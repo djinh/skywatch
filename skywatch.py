@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Amsterdam clear-sky watch.
+"""Amsterdam and Kootwijk clear-sky watch.
 
 Run by cron every 10 minutes. Between 1 hour before Amsterdam sunset and
 01:00 Europe/Amsterdam it reads the latest KNMI station observations, decides
-whether the sky over Amsterdam is clear, records the result, and sends at most
-one ntfy alert per evening. Python standard library only.
+whether the sky over each location is clear, records the result, and sends at
+most one ntfy alert per location per evening. Every alert reports both
+locations. Python standard library only.
 """
 
 import argparse
@@ -14,6 +15,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import tempfile
 import urllib.error
@@ -24,16 +26,21 @@ from zoneinfo import ZoneInfo
 # --- configuration ---------------------------------------------------------
 
 TZ = ZoneInfo("Europe/Amsterdam")
-LAT, LON = 52.3676, 4.9041
+LAT, LON = 52.3676, 4.9041  # Amsterdam; the window is shared (Kootwijk's sunset is ~4 min earlier)
 KNMI_URL = "https://www.knmi.nl/nederland-nu/weer/waarnemingen"
 NTFY_URL = "https://ntfy.sh/djinh-skywatch-7k3q9x"
-NTFY_TITLE = "Amsterdam Sky Watch"
+NTFY_TITLE = "Amsterdam & Kootwijk Sky Watch"
 TOKEN_FILE = os.environ.get("SKYWATCH_TOKEN_FILE", "/etc/skywatch/ntfy.env")
 STATE_DIR = os.environ.get("SKYWATCH_STATE_DIR", "/var/lib/skywatch")
 WWW_DIR = os.environ.get("SKYWATCH_WWW_DIR", "/var/lib/skywatch/www")
 
-PRIMARY = "Schiphol"
-OTHERS = ["Voorschoten", "Lelystad", "De Bilt", "Den Helder"]
+# Each location is decided by its primary station; if that has no Weer value,
+# a strict majority of `others` decides. Kootwijk has no fallback stations.
+LOCATIONS = {
+    "Amsterdam": {"primary": "Schiphol",
+                  "others": ["Voorschoten", "Lelystad", "De Bilt", "Den Helder"]},
+    "Kootwijk": {"primary": "Deelen", "others": []},
+}
 CLEAR_WEER = {"onbewolkt", "licht bewolkt"}
 MIN_ZICHT_M = 20000
 MAX_AGE_MIN = 40
@@ -194,27 +201,29 @@ def _clear(st):
     return st["weer"] in CLEAR_WEER and st["zicht_m"] >= MIN_ZICHT_M
 
 
-def decide(stations):
+def decide(stations, primary, others):
     """Return (is_clear, basis, explanation)."""
-    s = stations.get(PRIMARY)
+    s = stations.get(primary)
     if s and s.get("weer"):
         if s.get("zicht_m") is None:
-            return False, PRIMARY, f"{PRIMARY}: '{s['weer']}' but no visibility value"
+            return False, primary, f"{primary}: '{s['weer']}' but no visibility value"
         ok = _clear(s)
-        return ok, PRIMARY, f"{PRIMARY}: {s['weer']}, zicht {s['zicht_m']} m"
-    votes = {n: _clear(stations.get(n)) for n in OTHERS}
+        return ok, primary, f"{primary}: {s['weer']}, zicht {s['zicht_m']} m"
+    if not others:
+        return False, primary, f"{primary} has no cloud value"
+    votes = {n: _clear(stations.get(n)) for n in others}
     usable = {n: v for n, v in votes.items() if v is not None}
     yes = sum(usable.values())
     detail = ", ".join(f"{n}={'clear' if v else 'not clear' if v is False else 'n/a'}"
                        for n, v in votes.items())
-    ok = yes > len(OTHERS) / 2  # strict majority of all four, so 3 of 4
-    return ok, "majority", f"{PRIMARY} has no cloud value; {yes}/{len(OTHERS)} others clear ({detail})"
+    ok = yes > len(others) / 2  # strict majority of all of them, so 3 of 4
+    return ok, "majority", f"{primary} has no cloud value; {yes}/{len(others)} others clear ({detail})"
 
 
 # --- I/O helpers ------------------------------------------------------------
 
 def fetch(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": "skywatch/1.0 (black.funk.org)"})
+    req = urllib.request.Request(url, headers={"User-Agent": f"skywatch/1.0 ({socket.gethostname()})"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode(r.headers.get_content_charset() or "utf-8", "replace")
 
@@ -293,33 +302,42 @@ def run(args):
         return 1
 
     age = (now - obs_time).total_seconds() / 60
-    result.update(
-        observed_at=obs_time.isoformat(timespec="minutes"),
-        age_min=round(age, 1),
-        stations={n: stations.get(n) for n in [PRIMARY] + OTHERS},
-    )
-    if age > MAX_AGE_MIN and not args.ignore_age:
-        result.update(status="stale", clear=None,
-                      reason=f"observation is {age:.0f} min old (> {MAX_AGE_MIN})")
-    else:
-        ok, basis, why = decide(stations)
-        result.update(status="clear" if ok else "not_clear", clear=ok, basis=basis, reason=why)
-
+    result.update(observed_at=obs_time.isoformat(timespec="minutes"), age_min=round(age, 1))
     state = load_state()
-    alerted = state.get("last_alert_evening") == evening.isoformat()
-    result["alerted_this_evening"] = alerted
+    alerts = state.setdefault("alerts", {})
+    if "last_alert_evening" in state:  # pre-Kootwijk state: that alert was Amsterdam's
+        alerts.setdefault("Amsterdam", state.pop("last_alert_evening"))
+    stale = age > MAX_AGE_MIN and not args.ignore_age
+    locations = {}
+    for name, cfg in LOCATIONS.items():
+        loc = {"stations": {n: stations.get(n) for n in [cfg["primary"]] + cfg["others"]}}
+        if stale:
+            loc.update(status="stale", clear=None,
+                       reason=f"observation is {age:.0f} min old (> {MAX_AGE_MIN})")
+        else:
+            ok, basis, why = decide(stations, cfg["primary"], cfg["others"])
+            loc.update(status="clear" if ok else "not_clear", clear=ok, basis=basis, reason=why)
+        loc["alerted_this_evening"] = alerts.get(name) == evening.isoformat()
+        locations[name] = loc
+    result["locations"] = locations
+
     # Alerts only inside the real window, so a manual --force-window test can
-    # never use up tonight's one alert.
-    if result["clear"] and win and not alerted and not args.no_alert and not args.dry_run:
-        msg = (f"Clear sky over Amsterdam ({result['reason']}). "
-               f"KNMI observation {obs_time:%H:%M}.")
+    # never use up tonight's alerts.
+    newly = [n for n, loc in locations.items() if loc["clear"] and not loc["alerted_this_evening"]]
+    if newly and win and not args.no_alert and not args.dry_run:
+        label = {"clear": "clear", "not_clear": "not clear", "stale": "no fresh data"}
+        msg = "\n".join(
+            [f"Clear sky over {' and '.join(newly)}."]
+            + [f"{n}: {label[loc['status']]} ({loc['reason']})" for n, loc in locations.items()]
+            + [f"KNMI observation {obs_time:%H:%M}."])
         try:
             ntfy(msg)
-            state["last_alert_evening"] = evening.isoformat()
+            for n in newly:
+                alerts[n] = evening.isoformat()
+                locations[n]["alerted_this_evening"] = True
             state["last_alert_at"] = now.isoformat(timespec="seconds")
             write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
-            result["alerted_this_evening"] = True
-            result["alert_sent"] = True
+            result["alert_sent"] = newly
         except Exception as e:  # leave state alone so the next run retries
             result["alert_error"] = str(e)
 
@@ -343,7 +361,7 @@ def main():
     args = ap.parse_args()
 
     if args.test_ntfy:
-        status = ntfy("Test message from skywatch on black.funk.org — alerts are set up.",
+        status = ntfy(f"Test message from skywatch on {socket.gethostname()} — alerts are set up.",
                       tags="white_check_mark")
         print(f"ntfy responded HTTP {status}")
         return 0

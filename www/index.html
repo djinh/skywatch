@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amsterdam Sky Watch</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#1b1f24; --muted:#5f6b7a; --line:#e3e6ea;
+          --clear:#1f8a4c; --cloudy:#8a5a1f; --idle:#5f6b7a; --err:#b42318; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1419; --card:#171d24; --fg:#e6e9ed; --muted:#93a0af; --line:#27303a;
+            --clear:#4cc38a; --cloudy:#e0a458; --idle:#93a0af; --err:#f97066; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:1.25rem; margin:0 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+  .verdict { font-size:1.75rem; font-weight:650; margin:0; }
+  .clear { color:var(--clear); } .not_clear { color:var(--cloudy); }
+  .stale, .none { color:var(--idle); } .error { color:var(--err); }
+  .muted { color:var(--muted); font-size:.9rem; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:8px 4px; border-bottom:1px solid var(--line); }
+  th { font-weight:600; color:var(--muted); font-size:.85rem; }
+  td.num { text-align:right; } th.num { text-align:right; }
+  tr:last-child td { border-bottom:0; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:4px 16px; margin:0; }
+  dt { color:var(--muted); } dd { margin:0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Amsterdam Sky Watch</h1>
+  <div class="card">
+    <p id="verdict" class="verdict none">Loading…</p>
+    <p id="reason" class="muted"></p>
+  </div>
+  <div class="card">
+    <table>
+      <thead><tr><th>Station</th><th>Weer</th><th class="num">Zicht (m)</th></tr></thead>
+      <tbody id="stations"></tbody>
+    </table>
+  </div>
+  <div class="card">
+    <dl id="meta"></dl>
+  </div>
+  <p class="muted">Data: KNMI waarnemingen. Checked every 10 min from 1 h before sunset until 01:00. This page refreshes every minute.</p>
+</main>
+<script>
+const LABEL = { clear: "Clear sky", not_clear: "Not clear", stale: "Stale reading", error: "Error" };
+const fmt = s => s ? new Date(s).toLocaleString("nl-NL", { timeZone: "Europe/Amsterdam",
+  day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "–";
+const esc = s => String(s ?? "–").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
+
+async function load() {
+  try {
+    const r = await fetch("latest.json?" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status === 404 ? "No reading yet" : "HTTP " + r.status);
+    const d = await r.json();
+    const v = document.getElementById("verdict");
+    v.textContent = LABEL[d.status] || d.status;
+    v.className = "verdict " + (d.status in LABEL ? d.status : "none");
+    document.getElementById("reason").textContent = d.reason || d.error || "";
+    document.getElementById("stations").innerHTML = Object.entries(d.stations || {}).map(([n, s]) =>
+      `<tr><td>${esc(n)}</td><td>${esc(s && s.weer)}</td><td class="num">${esc(s && s.zicht_m)}</td></tr>`).join("");
+    const w = d.window || {};
+    const rows = [
+      ["KNMI observation", fmt(d.observed_at) + (d.age_min != null ? ` (${d.age_min} min old at check)` : "")],
+      ["Last check", fmt(d.checked_at)],
+      ["Sunset", fmt(w.sunset)],
+      ["Window", w.start ? `${fmt(w.start)} – ${fmt(w.end)}` : "manual run (outside window)"],
+      ["Alert this evening", d.alerted_this_evening ? "sent" : "not sent"],
+    ];
+    document.getElementById("meta").innerHTML = rows.map(([k, x]) => `<dt>${esc(k)}</dt><dd>${esc(x)}</dd>`).join("");
+  } catch (e) {
+    const v = document.getElementById("verdict");
+    v.textContent = e.message; v.className = "verdict error";
+  }
+}
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>

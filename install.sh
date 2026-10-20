@@ -1,0 +1,147 @@
+#!/bin/bash
+# Install or update the Amsterdam clear-sky watch on this server.
+# Run as root from a copy of the repo:   sudo bash install.sh
+# Safe to re-run: it updates /opt/skywatch and commits any changes.
+set -euo pipefail
+
+SRC="$(cd "$(dirname "$0")" && pwd)"
+REPO=/opt/skywatch
+STATE=/var/lib/skywatch
+ETC=/etc/skywatch
+SITE_NAME="${SKYWATCH_NGINX_SITE:-fuji-remote}"
+GIT_AUTHOR=(-c user.name="alexlh" -c user.email="alexlh@funk.org")
+TRAILER=$'\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'
+
+step() { printf '\n== %s\n' "$*"; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+[ "$(id -u)" -eq 0 ] || die "run as root (sudo bash $0)"
+
+step "Preflight"
+command -v python3 >/dev/null || die "python3 not found"
+command -v git     >/dev/null || die "git not found"
+systemctl is-active --quiet nginx || die "nginx is not running"
+if ! command -v cron >/dev/null && ! systemctl list-unit-files cron.service cronie.service 2>/dev/null | grep -q '^cron'; then
+  die "no cron daemon installed. Nothing has been changed; tell Claude and decide whether to install cron (apt install cron) or use a systemd timer."
+fi
+python3 -c 'import zoneinfo; zoneinfo.ZoneInfo("Europe/Amsterdam")' || die "Europe/Amsterdam time zone data missing (apt install tzdata)"
+echo "ok: python3 $(python3 -c 'import platform;print(platform.python_version())'), git, nginx, cron, tzdata"
+
+step "Code repository in $REPO"
+mkdir -p "$REPO"
+[ "$SRC" = "$REPO" ] || for f in skywatch.py install.sh README.md .gitignore www/index.html \
+         deploy/skywatch.cron deploy/nginx-skywatch.conf deploy/logrotate-skywatch; do
+  install -D -m "$( [ "$f" = skywatch.py ] || [ "$f" = install.sh ] && echo 755 || echo 644 )" "$SRC/$f" "$REPO/$f"
+done
+cd "$REPO"
+if [ ! -d .git ]; then
+  git init -q -b main
+  git add -A
+  git "${GIT_AUTHOR[@]}" commit -q -m "Amsterdam clear-sky watch: initial install${TRAILER}"
+  echo "created git repo, commit $(git rev-parse --short HEAD)"
+else
+  git add -A
+  if git diff --cached --quiet; then echo "no code changes"
+  else git "${GIT_AUTHOR[@]}" commit -q -m "Update skywatch from install.sh${TRAILER}"; echo "committed $(git rev-parse --short HEAD)"; fi
+fi
+cd /
+
+step "State and web directories"
+install -d -m 755 "$STATE" "$STATE/www"
+ln -sfn "$REPO/www/index.html" "$STATE/www/index.html"
+echo "$STATE (history, state), $STATE/www (served at /skywatch/)"
+
+step "ntfy token in $ETC/ntfy.env"
+install -d -m 700 -o root -g root "$ETC"
+if [ -s "$ETC/ntfy.env" ] && grep -q '^NTFY_TOKEN=.\+' "$ETC/ntfy.env"; then
+  echo "token file already present, leaving it alone"
+elif [ -t 0 ]; then
+  read -rsp "Paste the ntfy access token (input hidden): " TOKEN; echo
+  [ -n "$TOKEN" ] || die "empty token"
+  ( umask 077; printf 'NTFY_TOKEN=%s\n' "$TOKEN" > "$ETC/ntfy.env" )
+  unset TOKEN
+  echo "token saved"
+else
+  echo "WARNING: no token file and no terminal to ask on. Re-run with: ssh -t black.funk.org 'sudo bash $REPO/install.sh'"
+fi
+[ -e "$ETC/ntfy.env" ] && chown root:root "$ETC/ntfy.env" && chmod 600 "$ETC/ntfy.env"
+ls -l "$ETC/ntfy.env" 2>/dev/null || true
+
+step "nginx: /skywatch/ on the port-80 server block of $SITE_NAME"
+install -m 644 "$REPO/deploy/nginx-skywatch.conf" /etc/nginx/snippets/skywatch.conf
+SITE="$(readlink -f "/etc/nginx/sites-enabled/$SITE_NAME")" || die "site $SITE_NAME not found"
+if grep -q 'include snippets/skywatch.conf;' "$SITE"; then
+  echo "include already present in $SITE"
+else
+  BACKUP="/root/nginx-$SITE_NAME.bak.$(date +%Y%m%d%H%M%S)"   # outside sites-enabled on purpose
+  cp -p "$SITE" "$BACKUP"
+  python3 - "$SITE" <<'PY' || die "left $SITE unchanged (backup not needed). Add 'include snippets/skywatch.conf;' to the right server block by hand, then re-run."
+import re, sys
+path = sys.argv[1]
+lines = open(path).read().split("\n")
+depth, blocks, cur = 0, [], None
+for i, raw in enumerate(lines):
+    code = raw.split("#", 1)[0]
+    if depth == 0 and re.match(r"\s*server\s*(\{|$)", code):
+        cur = {"start": i, "listen": [], "port80": False}
+    if cur is not None and depth == 1 and re.match(r"\s*return\s", code):
+        cur["returns"] = True
+    if cur is not None and depth >= 1 and re.match(r"\s*listen\s", code):
+        cur["listen"].append(i)
+        ports = re.findall(r"(?:^|:|\s)(\d+)(?=[\s;])", code.split("listen", 1)[1])
+        if "80" in ports:
+            cur["port80"] = True
+    depth += code.count("{") - code.count("}")
+    if cur is not None and depth == 0 and "}" in code:
+        if not cur["listen"]:
+            cur["port80"] = True  # no listen directive means *:80
+        blocks.append(cur); cur = None
+cands = [b for b in blocks if b["port80"]]
+if len(cands) != 1:
+    sys.exit(f"found {len(cands)} server blocks on port 80 in {path}; expected exactly 1. Not editing.")
+b = cands[0]
+if b.get("returns"):
+    sys.exit(f"the port-80 server block in {path} has a server-level 'return' (e.g. an HTTPS redirect), so /skywatch/ would never be reached there. Not editing.")
+at = b["listen"][-1] if b["listen"] else b["start"]
+indent = re.match(r"\s*", lines[at + (0 if b["listen"] else 1)]).group(0) or "    "
+lines.insert(at + 1, f"{indent}include snippets/skywatch.conf;  # Amsterdam clear-sky watch status page")
+open(path, "w").write("\n".join(lines))
+print(f"added include after line {at + 1} of {path}")
+PY
+  if ! nginx -t 2>&1; then
+    cp -p "$BACKUP" "$SITE"
+    die "nginx -t failed; restored $SITE from $BACKUP. Nothing else in nginx was changed."
+  fi
+  echo "backup of the original: $BACKUP"
+fi
+systemctl reload nginx
+echo "nginx reloaded"
+
+step "logrotate"
+install -m 644 "$REPO/deploy/logrotate-skywatch" /etc/logrotate.d/skywatch
+echo "ok"
+
+step "Test 1: tonight's window"
+python3 "$REPO/skywatch.py" --window
+
+step "Test 2: live KNMI page (forced run, alerts off)"
+python3 "$REPO/skywatch.py" --force-window --no-alert -v || die "live check failed (see above)"
+
+step "Test 3: status page"
+for host in localhost black.funk.org; do
+  printf '%s: page %s, latest.json %s\n' "$host" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/)" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/latest.json)"
+done
+
+step "Test 4: ntfy test message"
+if [ -s "$ETC/ntfy.env" ]; then python3 "$REPO/skywatch.py" --test-ntfy || echo "WARNING: ntfy test failed"
+else echo "skipped: no token yet"; fi
+
+step "cron"
+install -m 644 -o root -g root "$REPO/deploy/skywatch.cron" /etc/cron.d/skywatch
+touch /var/log/skywatch.log
+echo "installed /etc/cron.d/skywatch (every 10 min, log: /var/log/skywatch.log)"
+
+step "Done"
+echo "Status page: http://black.funk.org/skywatch/"

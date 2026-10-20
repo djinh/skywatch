@@ -1,0 +1,8 @@
+/var/log/skywatch.log /var/lib/skywatch/history.jsonl {
+    monthly
+    rotate 12
+    compress
+    missingok
+    notifempty
+    copytruncate
+}

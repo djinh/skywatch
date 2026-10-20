@@ -2,7 +2,8 @@
 
 Checks KNMI's live station observations on evenings and sends an ntfy push when
 the sky over Amsterdam or Kootwijk is clear: at most one per location per
-evening. Runs on krakow (moved from black.funk.org on 2026-10-20).
+evening. Runs on krakow.funk.org (moved from black.funk.org on 2026-10-20).
+Code: <https://github.com/djinh/skywatch>.
 
 ## What it does
 
@@ -45,7 +46,8 @@ evening. Runs on krakow (moved from black.funk.org on 2026-10-20).
 
 | Path | What |
 |---|---|
-| `/opt/skywatch/` | this git repo (code, page, deploy files) |
+| `/opt/skywatch/` | installed copy of this repo (code, page, deploy files), written by `install.sh`; not a git repo |
+| `/opt/skywatch/VERSION` | deployed commit and time, e.g. `5ea4e8e deployed 2026-10-20T21:00:00+02:00` |
 | `/etc/cron.d/skywatch` | copy of `deploy/skywatch.cron` |
 | `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the port-80 server block of `/etc/nginx/sites-available/default` |
 | `/etc/logrotate.d/skywatch` | copy of `deploy/logrotate-skywatch` |
@@ -53,7 +55,7 @@ evening. Runs on krakow (moved from black.funk.org on 2026-10-20).
 | `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `www/` (served at `/skywatch/`) |
 | `/var/log/skywatch.log` | cron output (normally only errors) |
 
-Status page: <http://46.23.87.179/skywatch/>. It shows `latest.json` and
+Status page: <http://krakow.funk.org/skywatch/> (also <http://46.23.87.179/skywatch/>). It shows `latest.json` and
 refreshes every minute.
 
 ## Commands
@@ -71,11 +73,30 @@ To allow more alerts tonight, delete `/var/lib/skywatch/state.json`.
 
 ## Changing it
 
-Edit the files in `/opt/skywatch` (or in a copy), then run `sudo bash install.sh`
-from that directory with `SKYWATCH_NGINX_SITE=default`. The installer is safe to re-run: it copies the files into
-`/opt/skywatch`, commits any changes, reinstalls the cron/nginx/logrotate files,
+GitHub is the source of truth; don't edit `/opt/skywatch` directly, since the
+next install overwrites it. Work in a clone (on krakow:
+`/home/alexlh/claude/skywatch`), then:
+
+```sh
+git commit -am "..." && git push
+sudo bash install.sh        # from the clone
+cat /opt/skywatch/VERSION   # what is running now
+```
+
+The installer is safe to re-run. It refuses to deploy uncommitted changes
+(override with `SKYWATCH_ALLOW_DIRTY=1`, which marks `VERSION` as `-dirty`) and
+warns when the commit isn't pushed yet. It copies the files into
+`/opt/skywatch`, writes `VERSION`, reinstalls the cron/nginx/logrotate files,
 and runs the tests. It asks for the ntfy token only when `/etc/skywatch/ntfy.env`
-is missing.
+is missing. The nginx site defaults to `default`; set `SKYWATCH_NGINX_SITE` to
+use another.
+
+Running `sudo bash /opt/skywatch/install.sh` reinstalls the system files and
+reruns the tests without changing the code.
+
+To roll back, check out the earlier commit in the clone and run the installer
+(it deploys whatever `HEAD` is):
+`git checkout <commit> && sudo bash install.sh && git checkout main`.
 
 To stop it: `sudo rm /etc/cron.d/skywatch`.
 

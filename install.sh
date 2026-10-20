@@ -1,18 +1,21 @@
 #!/bin/bash
 # Install or update the Amsterdam clear-sky watch on this server.
-# Run as root from a copy of the repo:   sudo bash install.sh
-# Safe to re-run: it updates /opt/skywatch and commits any changes.
+# Run as root from a git clone (github.com/djinh/skywatch):   sudo bash install.sh
+# Safe to re-run: it copies the committed code to /opt/skywatch, records the
+# deployed commit in /opt/skywatch/VERSION and reinstalls the system files.
+# /opt/skywatch is a plain installed copy, not a repo; history lives on GitHub.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 REPO=/opt/skywatch
 STATE=/var/lib/skywatch
 ETC=/etc/skywatch
-SITE_NAME="${SKYWATCH_NGINX_SITE:-fuji-remote}"
-GIT_AUTHOR=(-c user.name="alexlh" -c user.email="alexlh@funk.org")
-TRAILER=$'\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'
+SITE_NAME="${SKYWATCH_NGINX_SITE:-default}"
 
 step() { printf '\n== %s\n' "$*"; }
+# The clone belongs to a normal user: trust it for these calls only, and never
+# let root rewrite its index (GIT_OPTIONAL_LOCKS=0 stops status refreshing it).
+srcgit() { GIT_OPTIONAL_LOCKS=0 git -c safe.directory="$SRC" -C "$SRC" "$@"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo bash $0)"
@@ -27,24 +30,41 @@ fi
 python3 -c 'import zoneinfo; zoneinfo.ZoneInfo("Europe/Amsterdam")' || die "Europe/Amsterdam time zone data missing (apt install tzdata)"
 echo "ok: python3 $(python3 -c 'import platform;print(platform.python_version())'), git, nginx, cron, tzdata"
 
-step "Code repository in $REPO"
-mkdir -p "$REPO"
-[ "$SRC" = "$REPO" ] || for f in skywatch.py install.sh README.md .gitignore www/index.html \
-         deploy/skywatch.cron deploy/nginx-skywatch.conf deploy/logrotate-skywatch; do
-  install -D -m "$( [ "$f" = skywatch.py ] || [ "$f" = install.sh ] && echo 755 || echo 644 )" "$SRC/$f" "$REPO/$f"
-done
-cd "$REPO"
-if [ ! -d .git ]; then
-  git init -q -b main
-  git add -A
-  git "${GIT_AUTHOR[@]}" commit -q -m "Amsterdam clear-sky watch: initial install${TRAILER}"
-  echo "created git repo, commit $(git rev-parse --short HEAD)"
+step "Code in $REPO"
+if [ "$SRC" = "$REPO" ]; then
+  echo "running from the installed copy: reinstalling system files only, code unchanged ($(cat "$REPO/VERSION" 2>/dev/null || echo 'version unknown'))"
 else
-  git add -A
-  if git diff --cached --quiet; then echo "no code changes"
-  else git "${GIT_AUTHOR[@]}" commit -q -m "Update skywatch from install.sh${TRAILER}"; echo "committed $(git rev-parse --short HEAD)"; fi
+  srcgit rev-parse --git-dir >/dev/null 2>&1 || die "$SRC is not a git clone. Run this from a clone of github.com/djinh/skywatch."
+  VERSION="$(srcgit rev-parse --short HEAD)"
+  if [ -n "$(srcgit status --porcelain --untracked-files=no)" ]; then
+    VERSION="$VERSION-dirty"
+    [ "${SKYWATCH_ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes in $SRC. Commit them first, or set SKYWATCH_ALLOW_DIRTY=1 to deploy them anyway."
+    echo "WARNING: deploying uncommitted changes (VERSION will say -dirty)"
+  fi
+  [ -n "$(srcgit branch -r --contains HEAD --list 'origin/*' 2>/dev/null)" ] || echo "WARNING: commit ${VERSION%-dirty} is not pushed to GitHub yet"
+
+  mkdir -p "$REPO"
+  # The first installer kept a local repo here. Drop it once GitHub has its commits; otherwise keep a backup.
+  if [ -d "$REPO/.git" ]; then
+    OLD_HEAD="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || true)"
+    if [ -n "$OLD_HEAD" ] && srcgit merge-base --is-ancestor "$OLD_HEAD" HEAD 2>/dev/null; then
+      rm -rf "$REPO/.git"
+      echo "removed old $REPO/.git (its commits are in $SRC)"
+    else
+      BACKUP_GIT="/root/skywatch-git.bak.$(date +%Y%m%d%H%M%S)"
+      mv "$REPO/.git" "$BACKUP_GIT"
+      echo "WARNING: old $REPO/.git has commits not in $SRC; moved it to $BACKUP_GIT"
+    fi
+  fi
+  rm -f "$REPO/.gitignore"
+
+  for f in skywatch.py install.sh README.md www/index.html \
+           deploy/skywatch.cron deploy/nginx-skywatch.conf deploy/logrotate-skywatch; do
+    install -D -m "$( [ "$f" = skywatch.py ] || [ "$f" = install.sh ] && echo 755 || echo 644 )" "$SRC/$f" "$REPO/$f"
+  done
+  printf '%s deployed %s\n' "$VERSION" "$(date -Is)" > "$REPO/VERSION"
+  echo "installed $VERSION"
 fi
-cd /
 
 step "State and web directories"
 install -d -m 755 "$STATE" "$STATE/www"
@@ -62,7 +82,7 @@ elif [ -t 0 ]; then
   unset TOKEN
   echo "token saved"
 else
-  echo "WARNING: no token file and no terminal to ask on. Re-run with: ssh -t black.funk.org 'sudo bash $REPO/install.sh'"
+  echo "WARNING: no token file and no terminal to ask on. Re-run with: ssh -t krakow.funk.org 'sudo bash $REPO/install.sh'"
 fi
 [ -e "$ETC/ntfy.env" ] && chown root:root "$ETC/ntfy.env" && chmod 600 "$ETC/ntfy.env"
 ls -l "$ETC/ntfy.env" 2>/dev/null || true
@@ -128,7 +148,7 @@ step "Test 2: live KNMI page (forced run, alerts off)"
 python3 "$REPO/skywatch.py" --force-window --no-alert -v || die "live check failed (see above)"
 
 step "Test 3: status page"
-for host in localhost black.funk.org; do
+for host in localhost krakow.funk.org; do
   printf '%s: page %s, latest.json %s\n' "$host" \
     "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/)" \
     "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/latest.json)"
@@ -144,4 +164,5 @@ touch /var/log/skywatch.log
 echo "installed /etc/cron.d/skywatch (every 10 min, log: /var/log/skywatch.log)"
 
 step "Done"
-echo "Status page: http://black.funk.org/skywatch/"
+echo "Deployed: $(cat "$REPO/VERSION" 2>/dev/null || echo 'version unknown')"
+echo "Status page: http://krakow.funk.org/skywatch/"

@@ -28,6 +28,11 @@
   tr:last-child td { border-bottom:0; }
   dl { display:grid; grid-template-columns:auto 1fr; gap:4px 16px; margin:0; }
   dt { color:var(--muted); } dd { margin:0; }
+  figure { margin:0; }
+  figure img { display:block; width:100%; height:auto; aspect-ratio:920/591; border-radius:8px; background:var(--line); }
+  figcaption { margin-top:8px; }
+  .warn { color:var(--err); }
+  .muted a { color:inherit; }
 </style>
 </head>
 <body>
@@ -35,9 +40,15 @@
   <h1>Amsterdam &amp; Kootwijk Sky Watch</h1>
   <div id="locations"><div class="card"><p class="verdict none">Loading…</p></div></div>
   <div class="card">
+    <figure>
+      <a href="satellite.jpg"><img id="sat" alt="Latest KNMI satellite image of Western Europe" width="920" height="591"></a>
+      <figcaption class="muted" id="sat-caption">Satellite image loading…</figcaption>
+    </figure>
+  </div>
+  <div class="card">
     <dl id="meta"></dl>
   </div>
-  <p class="muted">Data: KNMI waarnemingen. Checked every 10 min from 1 h before sunset until 01:00. This page refreshes every minute.</p>
+  <p class="muted">Data: KNMI waarnemingen (checked every 10 min from 1 h before sunset until 01:00) and <a href="https://www.knmi.nl/nederland-nu/weer/actueel-weer/satellietbeelden">satellietbeelden</a> (checked every 10 min, all day). This page refreshes every minute.</p>
 </main>
 <script>
 const LABEL = { clear: "Clear sky", not_clear: "Not clear", stale: "Stale reading", error: "Error" };
@@ -77,7 +88,31 @@ async function load() {
       `<div class="card"><p class="verdict error">${esc(e.message)}</p></div>`;
   }
 }
-load(); setInterval(load, 60000);
+let satKey = null;
+async function loadSat() {
+  const cap = document.getElementById("sat-caption");
+  try {
+    const r = await fetch("satellite.json?" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status === 404 ? "No satellite image yet" : "HTTP " + r.status);
+    const m = await r.json();
+    const key = m.etag || m.fetched_at;
+    // Only swap the image when KNMI published a new one.
+    if (key && key !== satKey) {
+      document.getElementById("sat").src = "satellite.jpg?v=" + encodeURIComponent(key);
+      satKey = key;
+    }
+    const ageMin = m.modified ? (Date.now() - new Date(m.modified)) / 60000 : null;
+    const old = ageMin != null && ageMin > 60;
+    cap.innerHTML = `KNMI satellite image (capture time in the corner, UTC), updated by KNMI ${esc(fmt(m.modified))}` +
+      (old ? ` <span class="warn">(${Math.round(ageMin)} min ago)</span>` : "") +
+      ` · last checked ${esc(fmt(m.checked_at))}` +
+      (m.error ? `<br><span class="warn">Last update failed: ${esc(m.error)}</span>` : "");
+  } catch (e) {
+    cap.innerHTML = `<span class="warn">${esc(e.message)}</span>`;
+  }
+}
+load(); loadSat();
+setInterval(() => { load(); loadSat(); }, 60000);
 </script>
 </body>
 </html>

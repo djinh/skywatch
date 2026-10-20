@@ -149,9 +149,10 @@ python3 "$REPO/skywatch.py" --force-window --no-alert -v || die "live check fail
 
 step "Test 3: status page"
 for host in localhost krakow.funk.org; do
-  printf '%s: page %s, latest.json %s\n' "$host" \
+  printf '%s: page %s, latest.json %s, satellite.jpg %s\n' "$host" \
     "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/)" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/latest.json)"
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/latest.json)" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/satellite.jpg)"
 done
 
 step "Test 4: ntfy test message"

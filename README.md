@@ -2,16 +2,25 @@
 
 Checks KNMI's live station observations on evenings and sends an ntfy push when
 the sky over Amsterdam or Kootwijk is clear: at most one per location per
-evening. Runs on krakow.funk.org (moved from black.funk.org on 2026-10-20).
+evening. The status page also shows KNMI's latest satellite image. Runs on krakow.funk.org (moved from black.funk.org on 2026-10-20).
 Code: <https://github.com/djinh/skywatch>.
 
 ## What it does
 
 `skywatch.py` (Python 3 standard library only) runs from cron every 10 minutes.
 
-1. **Window.** It only acts from 1 hour before Amsterdam sunset
+0. **Satellite image (every run, all day).** It mirrors the image from
+   <https://www.knmi.nl/nederland-nu/weer/actueel-weer/satellietbeelden>
+   (KNMI overwrites `satlast.jpg` on its CDN with each new picture, roughly
+   every 15 minutes) to `/var/lib/skywatch/www/satellite.jpg`. It sends the last
+   ETag, so an unchanged image is a 304 with no download. A response that isn't
+   a JPEG is rejected and the previous image stays. `satellite.json` next to
+   it records KNMI's Last-Modified time, the last check, and the last error if
+   any. The page swaps the image only when the ETag changes and flags it when
+   KNMI's copy is over an hour old. `--no-satellite` skips this step.
+1. **Window.** It only checks the sky from 1 hour before Amsterdam sunset
    (52.3676 N, 4.9041 E, computed with the NOAA solar formula) until 01:00
-   Europe/Amsterdam. Outside that it exits without fetching anything.
+   Europe/Amsterdam. Outside that it exits after step 0.
 2. **Fetch.** It reads <https://www.knmi.nl/nederland-nu/weer/waarnemingen>, takes the
    timestamp from the "Waarnemingen &lt;date&gt; &lt;time&gt; uur" heading, and reads
    *Weer* and *Zicht* for Schiphol, Voorschoten, Lelystad, De Bilt, Den Helder
@@ -52,11 +61,11 @@ Code: <https://github.com/djinh/skywatch>.
 | `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the port-80 server block of `/etc/nginx/sites-available/default` |
 | `/etc/logrotate.d/skywatch` | copy of `deploy/logrotate-skywatch` |
 | `/etc/skywatch/ntfy.env` | `NTFY_TOKEN=…` (root:root, mode 600, **not** in git) |
-| `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `www/` (served at `/skywatch/`) |
+| `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `satellite.jpg`, `satellite.json`) |
 | `/var/log/skywatch.log` | cron output (normally only errors) |
 
 Status page: <http://krakow.funk.org/skywatch/> (also <http://46.23.87.179/skywatch/>). It shows `latest.json` and
-refreshes every minute.
+the satellite image, and refreshes every minute.
 
 ## Commands
 

@@ -5,11 +5,13 @@ Run by cron every 10 minutes. Between 1 hour before Amsterdam sunset and
 01:00 Europe/Amsterdam it reads the latest KNMI station observations, decides
 whether the sky over each location is clear, records the result, and sends at
 most one ntfy alert per location per evening. Every alert reports both
-locations. Python standard library only.
+locations. Every run, inside the window or not, also mirrors KNMI's latest
+satellite image for the status page. Python standard library only.
 """
 
 import argparse
 import datetime as dt
+import email.utils
 import html
 import json
 import math
@@ -28,6 +30,10 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("Europe/Amsterdam")
 LAT, LON = 52.3676, 4.9041  # Amsterdam; the window is shared (Kootwijk's sunset is ~4 min earlier)
 KNMI_URL = "https://www.knmi.nl/nederland-nu/weer/waarnemingen"
+SAT_PAGE = "https://www.knmi.nl/nederland-nu/weer/actueel-weer/satellietbeelden"
+# The image shown on SAT_PAGE. KNMI overwrites it under this name with each new picture.
+SAT_URL = "https://cdn.knmi.nl/knmi/map/page/weer/actueel-weer/satelliet/satlast.jpg"
+SAT_MAX_BYTES = 5_000_000
 NTFY_URL = "https://ntfy.sh/djinh-skywatch-7k3q9x"
 NTFY_TITLE = "Amsterdam & Kootwijk Sky Watch"
 TOKEN_FILE = os.environ.get("SKYWATCH_TOKEN_FILE", "/etc/skywatch/ntfy.env")
@@ -222,8 +228,11 @@ def decide(stations, primary, others):
 
 # --- I/O helpers ------------------------------------------------------------
 
+USER_AGENT = f"skywatch/1.0 ({socket.gethostname()})"
+
+
 def fetch(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": f"skywatch/1.0 ({socket.gethostname()})"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode(r.headers.get_content_charset() or "utf-8", "replace")
 
@@ -246,14 +255,61 @@ def ntfy(message, tags="star2"):
         return r.status
 
 
-def write_json_atomic(path, obj):
+def write_atomic(path, data: bytes):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
-    with os.fdopen(fd, "w") as f:
-        json.dump(obj, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
+
+
+def write_json_atomic(path, obj):
+    write_atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def mirror_satellite(now):
+    """Copy KNMI's latest satellite image to WWW_DIR/satellite.jpg.
+
+    Sends the previous ETag, so an unchanged image costs a 304 and no download.
+    On failure the previous image stays and satellite.json records the error.
+    Returns a one-line status.
+    """
+    img_path = os.path.join(WWW_DIR, "satellite.jpg")
+    meta_path = os.path.join(WWW_DIR, "satellite.json")
+    try:
+        with open(meta_path) as f:
+            meta = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        meta = {}
+    meta.update(source=SAT_PAGE, checked_at=now.isoformat(timespec="seconds"))
+    headers = {"User-Agent": USER_AGENT}
+    if meta.get("etag") and os.path.exists(img_path):
+        headers["If-None-Match"] = meta["etag"]
+    try:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(SAT_URL, headers=headers), timeout=30) as r:
+                data = r.read(SAT_MAX_BYTES + 1)
+                etag, modified = r.headers.get("ETag"), r.headers.get("Last-Modified")
+        except urllib.error.HTTPError as e:
+            if e.code != 304:
+                raise
+            meta.pop("error", None)
+            status = "unchanged"
+        else:
+            if not data.startswith(b"\xff\xd8") or len(data) > SAT_MAX_BYTES:
+                raise ValueError(f"not a JPEG of acceptable size ({len(data)} bytes)")
+            write_atomic(img_path, data)
+            meta.pop("error", None)
+            meta.update(etag=etag, fetched_at=now.isoformat(timespec="seconds"), bytes=len(data),
+                        modified=(email.utils.parsedate_to_datetime(modified).astimezone(TZ)
+                                  .isoformat(timespec="seconds") if modified else None))
+            status = f"updated ({len(data)} bytes, KNMI modified {meta['modified']})"
+    except (OSError, urllib.error.URLError, ValueError) as e:
+        meta["error"] = str(e)
+        status = f"error: {e}"
+    write_json_atomic(meta_path, meta)
+    return status
 
 
 def load_state():
@@ -274,6 +330,12 @@ def record(result):
 
 def run(args):
     now = dt.datetime.now(TZ)
+    if not (args.dry_run or args.html or args.no_satellite):
+        sat = mirror_satellite(now)
+        if sat.startswith("error"):
+            print(f"{now:%F %T} satellite {sat}", file=sys.stderr)
+        elif args.verbose:
+            print(f"satellite: {sat}")
     win = evening_window(now)
     if win is None and not args.force_window:
         if args.verbose:
@@ -355,6 +417,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="print the result; write nothing, send nothing")
     ap.add_argument("--ignore-age", action="store_true", help="don't skip old observations (for --html)")
     ap.add_argument("--html", help="parse this saved KNMI page instead of fetching")
+    ap.add_argument("--no-satellite", action="store_true", help="don't mirror the KNMI satellite image")
     ap.add_argument("--test-ntfy", action="store_true", help="send a test notification and exit")
     ap.add_argument("--window", action="store_true", help="print today's window and exit")
     ap.add_argument("-v", "--verbose", action="store_true")

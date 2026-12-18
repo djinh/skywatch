@@ -64,7 +64,7 @@ Code: <https://github.com/djinh/skywatch>.
 | `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `satellite.jpg`, `satellite.json`) |
 | `/var/log/skywatch.log` | cron output (normally only errors) |
 
-Status page: <http://krakow.funk.org/skywatch/> (also <http://46.23.87.179/skywatch/>). It shows `latest.json` and
+Status page: <http://krakow.funk.org/skywatch/>. It shows `latest.json` and
 the satellite image, and refreshes every minute.
 
 ## Commands

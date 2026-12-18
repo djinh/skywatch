@@ -7,12 +7,17 @@ whether the sky over each location is clear, records the result, and sends at
 most one ntfy alert per location per evening. Every alert reports both
 locations. Every run, inside the window or not, also mirrors KNMI's latest
 satellite image for the status page. Python standard library only.
+
+The ntfy topic and access token come from the config file (TOKEN_FILE), never
+from this code: the repository is public, and anyone who knows a topic can
+read it.
 """
 
 import argparse
 import datetime as dt
 import email.utils
-import html
+import fcntl
+import http.client
 import json
 import math
 import os
@@ -34,9 +39,12 @@ SAT_PAGE = "https://www.knmi.nl/nederland-nu/weer/actueel-weer/satellietbeelden"
 # The image shown on SAT_PAGE. KNMI overwrites it under this name with each new picture.
 SAT_URL = "https://cdn.knmi.nl/knmi/map/page/weer/actueel-weer/satelliet/satlast.jpg"
 SAT_MAX_BYTES = 5_000_000
-NTFY_URL = "https://ntfy.sh/djinh-skywatch-7k3q9x"
+NTFY_SERVER = "https://ntfy.sh"
 NTFY_TITLE = "Amsterdam & Kootwijk Sky Watch"
+# KEY=value lines: NTFY_TOPIC (the channel) and NTFY_TOKEN. Root-only, not in git.
 TOKEN_FILE = os.environ.get("SKYWATCH_TOKEN_FILE", "/etc/skywatch/ntfy.env")
+TOPIC_ENV = "SKYWATCH_NTFY_TOPIC"  # overrides NTFY_TOPIC from TOKEN_FILE
+TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # what ntfy accepts as a topic name
 STATE_DIR = os.environ.get("SKYWATCH_STATE_DIR", "/var/lib/skywatch")
 WWW_DIR = os.environ.get("SKYWATCH_WWW_DIR", "/var/lib/skywatch/www")
 
@@ -52,6 +60,12 @@ MIN_ZICHT_M = 20000
 MAX_AGE_MIN = 40
 WINDOW_BEFORE_SUNSET = dt.timedelta(hours=1)
 WINDOW_END = dt.time(1, 0)  # 01:00 local, the night after sunset
+
+
+def _now() -> dt.datetime:
+    """The current time; the tests replace this."""
+    return dt.datetime.now(TZ)
+
 
 MONTHS = {m: i + 1 for i, m in enumerate(
     "januari februari maart april mei juni juli augustus september oktober "
@@ -106,6 +120,10 @@ def evening_window(now: dt.datetime):
 
 
 # --- KNMI page parsing ------------------------------------------------------
+
+class PageFormatError(ValueError):
+    """The KNMI page doesn't have the heading or table we expect."""
+
 
 class _TableParser(HTMLParser):
     """Collects the <h2> texts and the cell texts of the first table after
@@ -162,9 +180,14 @@ def parse_timestamp(heading: str) -> dt.datetime:
     m = re.search(r"Waarnemingen\s+(\d{1,2})\s+([a-z]+)\s+(\d{4})\s+(\d{1,2}):(\d{2})\s+uur",
                   heading, re.I)
     if not m:
-        raise ValueError(f"unrecognised heading: {heading!r}")
+        raise PageFormatError(f"unrecognised heading: {heading!r}")
     d, mon, y, hh, mm = m.groups()
-    return dt.datetime(int(y), MONTHS[mon.lower()], int(d), int(hh), int(mm), tzinfo=TZ)
+    if mon.lower() not in MONTHS:
+        raise PageFormatError(f"unknown month in heading: {heading!r}")
+    try:
+        return dt.datetime(int(y), MONTHS[mon.lower()], int(d), int(hh), int(mm), tzinfo=TZ)
+    except ValueError:
+        raise PageFormatError(f"impossible date in heading: {heading!r}") from None
 
 
 def _to_int(s):
@@ -176,25 +199,28 @@ def parse_page(text: str):
     p = _TableParser()
     p.feed(text)
     if not p.heading:
-        raise ValueError("no 'Waarnemingen <date> <time> uur' heading found")
+        raise PageFormatError("no 'Waarnemingen <date> <time> uur' heading found")
     if not p.rows:
-        raise ValueError("no observations table found")
+        raise PageFormatError("no observations table found")
     header = [h.split(" ")[0].lower() for h in p.rows[0]]
     try:
         i_station, i_weer, i_zicht = (header.index(k) for k in ("station", "weer", "zicht"))
     except ValueError:
-        raise ValueError(f"unexpected table header: {p.rows[0]!r}")
+        raise PageFormatError(f"unexpected table header: {p.rows[0]!r}") from None
     stations = {}
     for row in p.rows[1:]:
         if len(row) <= i_station:
             continue
         name = row[i_station]
-        full = len(row) == len(header)  # only trust column positions on complete rows
-        weer = row[i_weer].strip().lower() if len(row) > i_weer else ""
+        if len(row) != len(header):
+            # Cells are missing, so the columns may be shifted (a wind direction
+            # like "ZZO 4" could land under Weer): trust nothing in this row.
+            stations[name] = {"weer": None, "zicht_m": None}
+            continue
+        weer = row[i_weer].strip().lower()
         if weer and (re.fullmatch(r"[\d.\s()-]+", weer)):
-            weer = ""  # a number where text belongs: row is shifted, ignore
-        zicht = _to_int(row[i_zicht]) if full and len(row) > i_zicht else None
-        stations[name] = {"weer": weer or None, "zicht_m": zicht}
+            weer = ""  # a number where text belongs: ignore
+        stations[name] = {"weer": weer or None, "zicht_m": _to_int(row[i_zicht])}
     return parse_timestamp(p.heading), stations
 
 
@@ -230,58 +256,196 @@ def decide(stations, primary, others):
 
 USER_AGENT = f"skywatch/1.0 ({socket.gethostname()})"
 
+# What a fetch can raise: URLError, HTTPError and timeouts are OSErrors;
+# IncompleteRead and BadStatusLine are HTTPExceptions; ValueError covers bad
+# data (PageFormatError, BadImage, UnicodeDecodeError).
+FETCH_ERRORS = (OSError, ValueError, http.client.HTTPException)
+
+
+class ConfigError(Exception):
+    """The ntfy configuration is missing or invalid. The message never contains
+    the topic or the token."""
+
+
+class BadImage(ValueError):
+    """The satellite download is not a JPEG of acceptable size."""
+
+
+def describe_error(e) -> str:
+    """A short description of a failure that is safe to publish on the status
+    page: no URLs, no topic, no raw exception text."""
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    if isinstance(e, urllib.error.URLError):
+        return "timed out" if isinstance(e.reason, TimeoutError) else "network error"
+    if isinstance(e, TimeoutError):
+        return "timed out"
+    if isinstance(e, http.client.HTTPException):
+        return "incomplete or malformed HTTP response"
+    if isinstance(e, PageFormatError):
+        return "page format not recognised"
+    if isinstance(e, BadImage):
+        return "not a JPEG of acceptable size"
+    if isinstance(e, UnicodeDecodeError):
+        return "undecodable response"
+    if isinstance(e, ConfigError):
+        return "alert configuration missing or invalid"
+    if isinstance(e, OSError):
+        return "network or file error"
+    return "unexpected error"
+
+
+def log(message):
+    """One line on stderr, which cron appends to the log file."""
+    print(f"{_now():%F %T} skywatch: {message}", file=sys.stderr)
+
 
 def fetch(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode(r.headers.get_content_charset() or "utf-8", "replace")
+        body = r.read()
+        charset = r.headers.get_content_charset() or "utf-8"
+    try:
+        return body.decode(charset, "replace")
+    except LookupError:  # a charset Python doesn't know
+        return body.decode("utf-8", "replace")
 
 
-def read_token():
-    with open(TOKEN_FILE) as f:
-        for line in f:
+class EnvSyntaxError(ValueError):
+    """A line of the config file can't be read. The message names the line
+    number and key, never the value."""
+
+
+def _env_value(raw, where):
+    """The value part of KEY=value, shell-like: "quoted" or 'quoted' (anything
+    after the closing quote must be a # comment), or bare (a whitespace-led
+    # starts a comment)."""
+    raw = raw.strip()
+    if raw[:1] in ("'", '"'):
+        end = raw.find(raw[0], 1)
+        if end < 0:
+            raise EnvSyntaxError(f"{where}: opening quote without a closing one")
+        rest = raw[end + 1:].strip()
+        if rest and not rest.startswith("#"):
+            raise EnvSyntaxError(f"{where}: unexpected text after the closing quote")
+        return raw[1:end]
+    return re.split(r"\s#", raw, maxsplit=1)[0].strip()
+
+
+def read_env_file(path) -> dict:
+    """KEY=value lines (`export KEY=value` and `KEY = value` too); blank
+    lines and # comments skipped; a UTF-8 byte order mark is ignored.
+    Raises EnvSyntaxError for a line it can't read."""
+    values = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for n, line in enumerate(f, 1):
             line = line.strip()
-            if line.startswith("NTFY_TOKEN="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    raise RuntimeError(f"NTFY_TOKEN not set in {TOKEN_FILE}")
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, raw = line.split("=", 1)
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[len("export "):].strip()
+            values[key] = _env_value(raw, f"line {n} ({key})")
+    return values
 
 
-def ntfy(message, tags="star2"):
+def load_ntfy_config():
+    """Return (topic, token) from TOKEN_FILE, with TOPIC_ENV overriding the topic.
+
+    Raises ConfigError, whose message names the file and key but never a value.
+    """
+    try:
+        values = read_env_file(TOKEN_FILE)
+    except OSError as e:
+        raise ConfigError(f"cannot read {TOKEN_FILE} ({e.strerror or type(e).__name__})") from None
+    except EnvSyntaxError as e:
+        raise ConfigError(f"cannot read {TOKEN_FILE}: {e}") from None
+    except ValueError:
+        raise ConfigError(f"cannot read {TOKEN_FILE} (not UTF-8 text)") from None
+    if os.environ.get(TOPIC_ENV):
+        topic, where = os.environ[TOPIC_ENV], f"${TOPIC_ENV}"
+    else:
+        topic, where = values.get("NTFY_TOPIC", ""), f"NTFY_TOPIC in {TOKEN_FILE}"
+    if not topic:
+        raise ConfigError(f"NTFY_TOPIC is not set in {TOKEN_FILE} (nor ${TOPIC_ENV})")
+    if not TOPIC_RE.fullmatch(topic):
+        raise ConfigError(f"{where} is not a valid ntfy topic name "
+                          "(letters, digits, '-' and '_' only, at most 64 characters)")
+    if not values.get("NTFY_TOKEN"):
+        raise ConfigError(f"NTFY_TOKEN is not set in {TOKEN_FILE}")
+    return topic, values["NTFY_TOKEN"]
+
+
+def ntfy(message, config, tags="star2"):
+    topic, token = config
     req = urllib.request.Request(
-        NTFY_URL, data=message.encode("utf-8"), method="POST",
-        headers={"Authorization": f"Bearer {read_token()}",
+        f"{NTFY_SERVER}/{topic}", data=message.encode("utf-8"), method="POST",
+        headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT,
                  "Title": NTFY_TITLE, "Tags": tags})
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.status
 
 
 def write_atomic(path, data: bytes):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+    """Replace `path` with `data` in one step; on failure no temp file is left."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def write_json_atomic(path, obj):
     write_atomic(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
+def _http_date(value):
+    """An HTTP date header as a local ISO time, or None if missing or unparseable.
+
+    HTTP dates are GMT; a "-0000" zone makes Python return a naive datetime,
+    which is UTC too, not the server's local time.
+    """
+    if not value:
+        return None
+    try:
+        d = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.astimezone(TZ).isoformat(timespec="seconds")
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def mirror_satellite(now):
     """Copy KNMI's latest satellite image to WWW_DIR/satellite.jpg.
 
     Sends the previous ETag, so an unchanged image costs a 304 and no download.
-    On failure the previous image stays and satellite.json records the error.
-    Returns a one-line status.
+    Everything is checked before the image is replaced: on failure the previous
+    image stays and satellite.json records a short error (no raw exception text:
+    the file is public). Returns a one-line status for the log.
     """
     img_path = os.path.join(WWW_DIR, "satellite.jpg")
     meta_path = os.path.join(WWW_DIR, "satellite.json")
-    try:
-        with open(meta_path) as f:
-            meta = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        meta = {}
+    meta = _read_json(meta_path)
     meta.update(source=SAT_PAGE, checked_at=now.isoformat(timespec="seconds"))
     headers = {"User-Agent": USER_AGENT}
     if meta.get("etag") and os.path.exists(img_path):
@@ -298,42 +462,78 @@ def mirror_satellite(now):
             status = "unchanged"
         else:
             if not data.startswith(b"\xff\xd8") or len(data) > SAT_MAX_BYTES:
-                raise ValueError(f"not a JPEG of acceptable size ({len(data)} bytes)")
+                raise BadImage(f"not a JPEG of acceptable size ({len(data)} bytes)")
+            modified = _http_date(modified)
             write_atomic(img_path, data)
             meta.pop("error", None)
-            meta.update(etag=etag, fetched_at=now.isoformat(timespec="seconds"), bytes=len(data),
-                        modified=(email.utils.parsedate_to_datetime(modified).astimezone(TZ)
-                                  .isoformat(timespec="seconds") if modified else None))
-            status = f"updated ({len(data)} bytes, KNMI modified {meta['modified']})"
-    except (OSError, urllib.error.URLError, ValueError) as e:
-        meta["error"] = str(e)
-        status = f"error: {e}"
-    write_json_atomic(meta_path, meta)
+            meta.update(etag=etag, fetched_at=now.isoformat(timespec="seconds"),
+                        bytes=len(data), modified=modified)
+            status = f"updated ({len(data)} bytes, KNMI modified {modified})"
+    except FETCH_ERRORS as e:
+        meta["error"] = describe_error(e)
+        status = f"error: {type(e).__name__}: {e}"
+    try:
+        write_json_atomic(meta_path, meta)
+    except OSError as e:
+        status = f"error: cannot write {meta_path}: {e} (image check: {status})"
     return status
 
 
 def load_state():
-    try:
-        with open(os.path.join(STATE_DIR, "state.json")) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    return _read_json(os.path.join(STATE_DIR, "state.json"))
 
 
 def record(result):
     write_json_atomic(os.path.join(WWW_DIR, "latest.json"), result)
+    os.makedirs(STATE_DIR, exist_ok=True)
     with open(os.path.join(STATE_DIR, "history.jsonl"), "a") as f:
         f.write(json.dumps(result, ensure_ascii=False) + "\n")
 
 
+def run_lock():
+    """Take the run lock, or return None if another run holds it.
+
+    One run at a time, so overlapping runs can't both read the state, both
+    alert and both save. The lock goes away with the process.
+    """
+    os.makedirs(STATE_DIR, exist_ok=True)
+    f = open(os.path.join(STATE_DIR, "run.lock"), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        return None
+    return f
+
+
 # --- main -------------------------------------------------------------------
 
-def run(args):
-    now = dt.datetime.now(TZ)
+def run(args, config=None):
+    """One check. Returns the exit status: 0 fine, 1 KNMI unreadable, alert
+    failed or another run busy. `config` is (topic, token); None only for
+    runs that send nothing."""
+    now = _now()
+    lock = None
+    if not args.dry_run:
+        lock = run_lock()
+        if lock is None:
+            log("another skywatch run is still going; skipped this one")
+            return 1
+    try:
+        return _run(args, config, now)
+    finally:
+        if lock:
+            lock.close()
+
+
+def _run(args, config, now):
     if not (args.dry_run or args.html or args.no_satellite):
-        sat = mirror_satellite(now)
+        try:
+            sat = mirror_satellite(now)
+        except Exception as e:  # the image is a side show: never let it stop the sky check
+            sat = f"error: unexpected {type(e).__name__}: {e}"
         if sat.startswith("error"):
-            print(f"{now:%F %T} satellite {sat}", file=sys.stderr)
+            log(f"satellite {sat}")
         elif args.verbose:
             print(f"satellite: {sat}")
     win = evening_window(now)
@@ -354,13 +554,21 @@ def run(args):
         "source": KNMI_URL,
     }
     try:
-        page = open(args.html).read() if args.html else fetch(KNMI_URL)
+        if args.html:
+            with open(args.html, encoding="utf-8", errors="replace") as f:
+                page = f.read()
+        else:
+            page = fetch(KNMI_URL)
         obs_time, stations = parse_page(page)
-    except (OSError, urllib.error.URLError, ValueError) as e:
-        result.update(status="error", clear=None, error=str(e))
+    except FETCH_ERRORS as e:
+        # latest.json is public: a short description there, the details in the log.
+        result.update(status="error", clear=None,
+                      error=f"KNMI observations could not be read: {describe_error(e)}")
         if not args.dry_run:
             record(result)
-        print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+        log(f"KNMI observations could not be read: {type(e).__name__}: {e}")
+        if args.verbose or args.dry_run:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
         return 1
 
     age = (now - obs_time).total_seconds() / 60
@@ -385,6 +593,7 @@ def run(args):
 
     # Alerts only inside the real window, so a manual --force-window test can
     # never use up tonight's alerts.
+    status = 0
     newly = [n for n, loc in locations.items() if loc["clear"] and not loc["alerted_this_evening"]]
     if newly and win and not args.no_alert and not args.dry_run:
         label = {"clear": "clear", "not_clear": "not clear", "stale": "no fresh data"}
@@ -393,47 +602,81 @@ def run(args):
             + [f"{n}: {label[loc['status']]} ({loc['reason']})" for n, loc in locations.items()]
             + [f"KNMI observation {obs_time:%H:%M}."])
         try:
-            ntfy(msg)
+            if config is None:
+                raise ConfigError("no ntfy configuration loaded")
+            ntfy(msg, config)
+        except Exception as e:  # leave state alone so the next run retries
+            # Neither the topic nor raw exception text goes into the log or the page.
+            what = describe_error(e)
+            result["alert_error"] = (f"The alert for {' and '.join(newly)} could not be sent "
+                                     f"({what}); the next run will try again.")
+            log(f"ALERT FAILED for {', '.join(newly)}: {what} ({type(e).__name__}); "
+                "state left unchanged, the next run retries")
+            status = 1
+        else:
             for n in newly:
                 alerts[n] = evening.isoformat()
                 locations[n]["alerted_this_evening"] = True
             state["last_alert_at"] = now.isoformat(timespec="seconds")
-            write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
             result["alert_sent"] = newly
-        except Exception as e:  # leave state alone so the next run retries
-            result["alert_error"] = str(e)
+            try:
+                write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
+            except OSError as e:
+                # The alert went out, but without the saved state the next run
+                # would send it again (every 10 minutes until this is fixed).
+                result["state_error"] = ("The alert was sent but could not be recorded; "
+                                         "later runs may send it again.")
+                log(f"STATE NOT SAVED after the alert for {', '.join(newly)} was sent: "
+                    f"{type(e).__name__}: {e}. Later runs will repeat the alert until "
+                    f"{STATE_DIR}/state.json can be written")
+                status = 1
 
     if not args.dry_run:
         record(result)
     if args.verbose or args.dry_run:
         print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0
+    return status
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--force-window", action="store_true", help="run even outside the evening window")
     ap.add_argument("--no-alert", action="store_true", help="never send an ntfy alert")
-    ap.add_argument("--dry-run", action="store_true", help="print the result; write nothing, send nothing")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the result; write nothing, send nothing, need no ntfy config")
     ap.add_argument("--ignore-age", action="store_true", help="don't skip old observations (for --html)")
     ap.add_argument("--html", help="parse this saved KNMI page instead of fetching")
     ap.add_argument("--no-satellite", action="store_true", help="don't mirror the KNMI satellite image")
+    ap.add_argument("--check-config", action="store_true",
+                    help="check that the ntfy topic and token are configured, send nothing, and exit")
     ap.add_argument("--test-ntfy", action="store_true", help="send a test notification and exit")
     ap.add_argument("--window", action="store_true", help="print today's window and exit")
     ap.add_argument("-v", "--verbose", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    if args.test_ntfy:
-        status = ntfy(f"Test message from skywatch on {socket.gethostname()} — alerts are set up.",
-                      tags="white_check_mark")
-        print(f"ntfy responded HTTP {status}")
-        return 0
     if args.window:
-        today = dt.datetime.now(TZ).date()
+        today = _now().date()
         ss = sunset(today)
         print(f"sunset {ss:%F %H:%M %Z}; window {ss - WINDOW_BEFORE_SUNSET:%H:%M} – 01:00")
         return 0
-    return run(args)
+    config = None
+    if not args.dry_run or args.check_config or args.test_ntfy:
+        # Every real run needs the alert channel, so a missing one shows up in
+        # the log at once, not only on the first clear evening.
+        try:
+            config = load_ntfy_config()
+        except ConfigError as e:
+            log(f"configuration error: {e}. Nothing was checked and no alert can be sent until this is fixed.")
+            return 2
+    if args.check_config:
+        print(f"ntfy configuration ok: topic and token set ({TOKEN_FILE})")
+        return 0
+    if args.test_ntfy:
+        status = ntfy(f"Test message from skywatch on {socket.gethostname()} — alerts are set up.",
+                      config, tags="white_check_mark")
+        print(f"ntfy responded HTTP {status}")
+        return 0
+    return run(args, config)
 
 
 if __name__ == "__main__":

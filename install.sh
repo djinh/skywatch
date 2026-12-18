@@ -4,13 +4,21 @@
 # Safe to re-run: it copies the committed code to /opt/skywatch, records the
 # deployed commit in /opt/skywatch/VERSION and reinstalls the system files.
 # /opt/skywatch is a plain installed copy, not a repo; history lives on GitHub.
+# It never sends an ntfy message unless SKYWATCH_TEST_NTFY=1 is set.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 REPO=/opt/skywatch
 STATE=/var/lib/skywatch
 ETC=/etc/skywatch
-SITE_NAME="${SKYWATCH_NGINX_SITE:-default}"
+# nginx site to hook the status page into: $SKYWATCH_NGINX_SITE if set, else
+# the enabled site that already includes it, else "default".
+SITE_NAME="${SKYWATCH_NGINX_SITE:-}"
+if [ -z "$SITE_NAME" ]; then
+  # grep finds nothing on a fresh server: `|| true` keeps pipefail from ending the script here.
+  SITE_NAME="$( { grep -l '^[[:space:]]*include snippets/skywatch.conf;' /etc/nginx/sites-enabled/* 2>/dev/null || true; } | head -n 1 | xargs -r basename)"
+  SITE_NAME="${SITE_NAME:-default}"
+fi
 
 step() { printf '\n== %s\n' "$*"; }
 # The clone belongs to a normal user: trust it for these calls only, and never
@@ -30,6 +38,55 @@ fi
 python3 -c 'import zoneinfo; zoneinfo.ZoneInfo("Europe/Amsterdam")' || die "Europe/Amsterdam time zone data missing (apt install tzdata)"
 echo "ok: python3 $(python3 -c 'import platform;print(platform.python_version())'), git, nginx, cron, tzdata"
 
+step "ntfy topic and token in $ETC/ntfy.env"
+# Checked before any code is copied, so a missing topic or token can't leave
+# new code in place that fails every cron run. The topic is the alert
+# channel's name and works like a password: it lives only in this root-only
+# file, never in the repo. Neither value is printed.
+install -d -m 700 -o root -g root "$ETC"
+config_has() {  # config_has KEY: is KEY set in ntfy.env, read exactly as skywatch.py reads it?
+  [ -s "$ETC/ntfy.env" ] || return 1
+  local rc=0
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SRC" "$ETC/ntfy.env" "$1" <<'PY' || rc=$?
+import sys
+sys.path.insert(0, sys.argv[1])
+import skywatch
+try:
+    values = skywatch.read_env_file(sys.argv[2])
+except (OSError, ValueError) as e:  # messages name the line and key, never a value
+    print(f"ERROR: cannot read {sys.argv[2]}: {e}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if values.get(sys.argv[3]) else 1)
+PY
+  [ "$rc" -le 1 ] || die "fix $ETC/ntfy.env by hand (see above), then re-run; nothing installed"
+  return "$rc"
+}
+ask_secret() {  # ask_secret KEY PROMPT: append KEY=<hidden input> to ntfy.env
+  local value
+  read -rsp "$2 (input hidden): " value; echo
+  [ -n "$value" ] || die "empty $1"
+  # A last line without a newline would swallow the new key.
+  if [ -s "$ETC/ntfy.env" ] && [ -n "$(tail -c 1 "$ETC/ntfy.env")" ]; then echo >> "$ETC/ntfy.env"; fi
+  ( umask 077; printf '%s=%s\n' "$1" "$value" >> "$ETC/ntfy.env" )
+  echo "$1 saved"
+}
+for key in NTFY_TOKEN NTFY_TOPIC; do
+  if config_has "$key"; then
+    echo "$key already set, leaving it alone"
+  elif [ -t 0 ]; then
+    case $key in
+      NTFY_TOKEN) ask_secret NTFY_TOKEN "Paste the ntfy access token" ;;
+      NTFY_TOPIC) ask_secret NTFY_TOPIC "Type the ntfy topic (letters, digits, - and _; make it long and random)" ;;
+    esac
+  else
+    echo "WARNING: $key missing from $ETC/ntfy.env and no terminal to ask on. Add it there by hand, or re-run in a terminal: sudo bash $SRC/install.sh"
+  fi
+done
+[ -e "$ETC/ntfy.env" ] && chown root:root "$ETC/ntfy.env" && chmod 600 "$ETC/ntfy.env"
+ls -l "$ETC/ntfy.env" 2>/dev/null || true
+PYTHONDONTWRITEBYTECODE=1 python3 "$SRC/skywatch.py" --check-config \
+  || die "ntfy configuration incomplete (see above). Nothing installed; fix $ETC/ntfy.env and re-run"
+
 step "Code in $REPO"
 if [ "$SRC" = "$REPO" ]; then
   echo "running from the installed copy: reinstalling system files only, code unchanged ($(cat "$REPO/VERSION" 2>/dev/null || echo 'version unknown'))"
@@ -42,6 +99,10 @@ else
     echo "WARNING: deploying uncommitted changes (VERSION will say -dirty)"
   fi
   [ -n "$(srcgit branch -r --contains HEAD --list 'origin/*' 2>/dev/null)" ] || echo "WARNING: commit ${VERSION%-dirty} is not pushed to GitHub yet"
+
+  # Offline tests (saved KNMI page, mocked network): nothing is installed if they fail.
+  ( cd "$SRC" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests ) \
+    || die "unit tests failed in $SRC; nothing installed"
 
   mkdir -p "$REPO"
   # The first installer kept a local repo here. Drop it once GitHub has its commits; otherwise keep a backup.
@@ -71,25 +132,10 @@ install -d -m 755 "$STATE" "$STATE/www"
 ln -sfn "$REPO/www/index.html" "$STATE/www/index.html"
 echo "$STATE (history, state), $STATE/www (served at /skywatch/)"
 
-step "ntfy token in $ETC/ntfy.env"
-install -d -m 700 -o root -g root "$ETC"
-if [ -s "$ETC/ntfy.env" ] && grep -q '^NTFY_TOKEN=.\+' "$ETC/ntfy.env"; then
-  echo "token file already present, leaving it alone"
-elif [ -t 0 ]; then
-  read -rsp "Paste the ntfy access token (input hidden): " TOKEN; echo
-  [ -n "$TOKEN" ] || die "empty token"
-  ( umask 077; printf 'NTFY_TOKEN=%s\n' "$TOKEN" > "$ETC/ntfy.env" )
-  unset TOKEN
-  echo "token saved"
-else
-  echo "WARNING: no token file and no terminal to ask on. Re-run with: ssh -t krakow.funk.org 'sudo bash $REPO/install.sh'"
-fi
-[ -e "$ETC/ntfy.env" ] && chown root:root "$ETC/ntfy.env" && chmod 600 "$ETC/ntfy.env"
-ls -l "$ETC/ntfy.env" 2>/dev/null || true
-
 step "nginx: /skywatch/ on the port-80 server block of $SITE_NAME"
 install -m 644 "$REPO/deploy/nginx-skywatch.conf" /etc/nginx/snippets/skywatch.conf
-SITE="$(readlink -f "/etc/nginx/sites-enabled/$SITE_NAME")" || die "site $SITE_NAME not found"
+[ -e "/etc/nginx/sites-enabled/$SITE_NAME" ] || die "nginx site $SITE_NAME not found in /etc/nginx/sites-enabled; set SKYWATCH_NGINX_SITE"
+SITE="$(readlink -f "/etc/nginx/sites-enabled/$SITE_NAME")"
 if grep -q 'include snippets/skywatch.conf;' "$SITE"; then
   echo "include already present in $SITE"
 else
@@ -148,16 +194,15 @@ step "Test 2: live KNMI page (forced run, alerts off)"
 python3 "$REPO/skywatch.py" --force-window --no-alert -v || die "live check failed (see above)"
 
 step "Test 3: status page"
-for host in localhost krakow.funk.org; do
-  printf '%s: page %s, latest.json %s, satellite.jpg %s\n' "$host" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/)" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/latest.json)" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/satellite.jpg)"
+# Follows redirects (the site may send http:// on to https://).
+BASE="${SKYWATCH_PUBLIC_URL:-https://krakow.funk.org/skywatch/}"
+for f in "" latest.json satellite.jpg; do
+  printf '%s%s: %s\n' "$BASE" "$f" "$(curl -sL -o /dev/null -w '%{http_code}' "$BASE$f")"
 done
 
 step "Test 4: ntfy test message"
-if [ -s "$ETC/ntfy.env" ]; then python3 "$REPO/skywatch.py" --test-ntfy || echo "WARNING: ntfy test failed"
-else echo "skipped: no token yet"; fi
+if [ "${SKYWATCH_TEST_NTFY:-}" = 1 ]; then python3 "$REPO/skywatch.py" --test-ntfy || echo "WARNING: ntfy test failed"
+else echo "skipped (set SKYWATCH_TEST_NTFY=1 to send one; the configuration was checked above)"; fi
 
 step "cron"
 install -m 644 -o root -g root "$REPO/deploy/skywatch.cron" /etc/cron.d/skywatch
@@ -166,4 +211,4 @@ echo "installed /etc/cron.d/skywatch (every 10 min, log: /var/log/skywatch.log)"
 
 step "Done"
 echo "Deployed: $(cat "$REPO/VERSION" 2>/dev/null || echo 'version unknown')"
-echo "Status page: http://krakow.funk.org/skywatch/"
+echo "Status page: $BASE"

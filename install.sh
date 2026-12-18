@@ -4,6 +4,7 @@
 # Safe to re-run: it copies the committed code to /opt/skywatch, records the
 # deployed commit in /opt/skywatch/VERSION and reinstalls the system files.
 # /opt/skywatch is a plain installed copy, not a repo; history lives on GitHub.
+# It never sends an ntfy message unless SKYWATCH_TEST_NTFY=1 is set.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
@@ -43,6 +44,10 @@ else
   fi
   [ -n "$(srcgit branch -r --contains HEAD --list 'origin/*' 2>/dev/null)" ] || echo "WARNING: commit ${VERSION%-dirty} is not pushed to GitHub yet"
 
+  # Offline tests (saved KNMI page, mocked network): nothing is installed if they fail.
+  ( cd "$SRC" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests ) \
+    || die "unit tests failed in $SRC; nothing installed"
+
   mkdir -p "$REPO"
   # The first installer kept a local repo here. Drop it once GitHub has its commits; otherwise keep a backup.
   if [ -d "$REPO/.git" ]; then
@@ -71,21 +76,32 @@ install -d -m 755 "$STATE" "$STATE/www"
 ln -sfn "$REPO/www/index.html" "$STATE/www/index.html"
 echo "$STATE (history, state), $STATE/www (served at /skywatch/)"
 
-step "ntfy token in $ETC/ntfy.env"
+step "ntfy topic and token in $ETC/ntfy.env"
+# The topic is the alert channel's name and works like a password: it lives
+# only in this root-only file, never in the repo. Neither value is printed.
 install -d -m 700 -o root -g root "$ETC"
-if [ -s "$ETC/ntfy.env" ] && grep -q '^NTFY_TOKEN=.\+' "$ETC/ntfy.env"; then
-  echo "token file already present, leaving it alone"
-elif [ -t 0 ]; then
-  read -rsp "Paste the ntfy access token (input hidden): " TOKEN; echo
-  [ -n "$TOKEN" ] || die "empty token"
-  ( umask 077; printf 'NTFY_TOKEN=%s\n' "$TOKEN" > "$ETC/ntfy.env" )
-  unset TOKEN
-  echo "token saved"
-else
-  echo "WARNING: no token file and no terminal to ask on. Re-run with: ssh -t krakow.funk.org 'sudo bash $REPO/install.sh'"
-fi
+ask_secret() {  # ask_secret KEY PROMPT: append KEY=<hidden input> to ntfy.env
+  local value
+  read -rsp "$2 (input hidden): " value; echo
+  [ -n "$value" ] || die "empty $1"
+  ( umask 077; printf '%s=%s\n' "$1" "$value" >> "$ETC/ntfy.env" )
+  echo "$1 saved"
+}
+for key in NTFY_TOKEN NTFY_TOPIC; do
+  if [ -s "$ETC/ntfy.env" ] && grep -q "^$key=.\+" "$ETC/ntfy.env"; then
+    echo "$key already set, leaving it alone"
+  elif [ -t 0 ]; then
+    case $key in
+      NTFY_TOKEN) ask_secret NTFY_TOKEN "Paste the ntfy access token" ;;
+      NTFY_TOPIC) ask_secret NTFY_TOPIC "Type the ntfy topic (letters, digits, - and _; make it long and random)" ;;
+    esac
+  else
+    echo "WARNING: $key missing from $ETC/ntfy.env and no terminal to ask on. Add it there by hand, or re-run in a terminal: sudo bash $REPO/install.sh"
+  fi
+done
 [ -e "$ETC/ntfy.env" ] && chown root:root "$ETC/ntfy.env" && chmod 600 "$ETC/ntfy.env"
 ls -l "$ETC/ntfy.env" 2>/dev/null || true
+python3 "$REPO/skywatch.py" --check-config || die "ntfy configuration incomplete (see above). Fix $ETC/ntfy.env and re-run; skywatch exits with an error until then"
 
 step "nginx: /skywatch/ on the port-80 server block of $SITE_NAME"
 install -m 644 "$REPO/deploy/nginx-skywatch.conf" /etc/nginx/snippets/skywatch.conf
@@ -150,14 +166,14 @@ python3 "$REPO/skywatch.py" --force-window --no-alert -v || die "live check fail
 step "Test 3: status page"
 for host in localhost krakow.funk.org; do
   printf '%s: page %s, latest.json %s, satellite.jpg %s\n' "$host" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/)" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/latest.json)" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://127.0.0.1/skywatch/satellite.jpg)"
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost/skywatch/)" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost/skywatch/latest.json)" \
+    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost/skywatch/satellite.jpg)"
 done
 
 step "Test 4: ntfy test message"
-if [ -s "$ETC/ntfy.env" ]; then python3 "$REPO/skywatch.py" --test-ntfy || echo "WARNING: ntfy test failed"
-else echo "skipped: no token yet"; fi
+if [ "${SKYWATCH_TEST_NTFY:-}" = 1 ]; then python3 "$REPO/skywatch.py" --test-ntfy || echo "WARNING: ntfy test failed"
+else echo "skipped (set SKYWATCH_TEST_NTFY=1 to send one; the configuration was checked above)"; fi
 
 step "cron"
 install -m 644 -o root -g root "$REPO/deploy/skywatch.cron" /etc/cron.d/skywatch

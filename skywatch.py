@@ -311,19 +311,42 @@ def fetch(url, timeout=30):
         return body.decode("utf-8", "replace")
 
 
+class EnvSyntaxError(ValueError):
+    """A line of the config file can't be read. The message names the line
+    number and key, never the value."""
+
+
+def _env_value(raw, where):
+    """The value part of KEY=value, shell-like: "quoted" or 'quoted' (anything
+    after the closing quote must be a # comment), or bare (a whitespace-led
+    # starts a comment)."""
+    raw = raw.strip()
+    if raw[:1] in ("'", '"'):
+        end = raw.find(raw[0], 1)
+        if end < 0:
+            raise EnvSyntaxError(f"{where}: opening quote without a closing one")
+        rest = raw[end + 1:].strip()
+        if rest and not rest.startswith("#"):
+            raise EnvSyntaxError(f"{where}: unexpected text after the closing quote")
+        return raw[1:end]
+    return re.split(r"\s#", raw, maxsplit=1)[0].strip()
+
+
 def read_env_file(path) -> dict:
-    """KEY=value lines; blank lines and # comments skipped, quotes stripped."""
+    """KEY=value lines (`export KEY=value` and `KEY = value` too); blank
+    lines and # comments skipped; a UTF-8 byte order mark is ignored.
+    Raises EnvSyntaxError for a line it can't read."""
     values = {}
-    with open(path) as f:
-        for line in f:
+    with open(path, encoding="utf-8-sig") as f:
+        for n, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
-            key, value = line.split("=", 1)
+            key, raw = line.split("=", 1)
             key = key.strip()
             if key.startswith("export "):
                 key = key[len("export "):].strip()
-            values[key] = value.strip().strip('"').strip("'")
+            values[key] = _env_value(raw, f"line {n} ({key})")
     return values
 
 
@@ -336,8 +359,10 @@ def load_ntfy_config():
         values = read_env_file(TOKEN_FILE)
     except OSError as e:
         raise ConfigError(f"cannot read {TOKEN_FILE} ({e.strerror or type(e).__name__})") from None
+    except EnvSyntaxError as e:
+        raise ConfigError(f"cannot read {TOKEN_FILE}: {e}") from None
     except ValueError:
-        raise ConfigError(f"cannot read {TOKEN_FILE} (not a text file)") from None
+        raise ConfigError(f"cannot read {TOKEN_FILE} (not UTF-8 text)") from None
     if os.environ.get(TOPIC_ENV):
         topic, where = os.environ[TOPIC_ENV], f"${TOPIC_ENV}"
     else:
@@ -593,8 +618,18 @@ def _run(args, config, now):
                 alerts[n] = evening.isoformat()
                 locations[n]["alerted_this_evening"] = True
             state["last_alert_at"] = now.isoformat(timespec="seconds")
-            write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
             result["alert_sent"] = newly
+            try:
+                write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
+            except OSError as e:
+                # The alert went out, but without the saved state the next run
+                # would send it again (every 10 minutes until this is fixed).
+                result["state_error"] = ("The alert was sent but could not be recorded; "
+                                         "later runs may send it again.")
+                log(f"STATE NOT SAVED after the alert for {', '.join(newly)} was sent: "
+                    f"{type(e).__name__}: {e}. Later runs will repeat the alert until "
+                    f"{STATE_DIR}/state.json can be written")
+                status = 1
 
     if not args.dry_run:
         record(result)

@@ -62,7 +62,7 @@ in the config file, and subscribe to it in the ntfy app.
 | Exit | Meaning |
 |---|---|
 | 0 | ran normally (including outside the window) |
-| 1 | the KNMI page couldn't be fetched or read, an alert failed, or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
+| 1 | the KNMI page couldn't be fetched or read, an alert failed, an alert was sent but `state.json` couldn't be saved (`STATE NOT SAVED …`: later runs repeat it until fixed), or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
 | 2 | the ntfy configuration is missing or invalid; nothing was checked |
 
 Details go to stderr (cron appends them to `/var/log/skywatch.log`). The
@@ -79,7 +79,7 @@ satellite download never stops the sky check.
 | `/etc/cron.d/skywatch` | copy of `deploy/skywatch.cron` |
 | `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the server's nginx site (on krakow: `/etc/nginx/sites-enabled/krakow`) |
 | `/etc/logrotate.d/skywatch` | copy of `deploy/logrotate-skywatch` |
-| `/etc/skywatch/ntfy.env` | `NTFY_TOPIC=…` and `NTFY_TOKEN=…` (root:root, mode 600, **not** in git). `SKYWATCH_NTFY_TOPIC` in the environment overrides the topic; `SKYWATCH_TOKEN_FILE` points to another file |
+| `/etc/skywatch/ntfy.env` | `NTFY_TOPIC=…` and `NTFY_TOKEN=…` (root:root, mode 600, **not** in git). Shell-style: `KEY=value`, optional `export`, matching quotes, ` # comments`. `SKYWATCH_NTFY_TOPIC` in the environment overrides the topic; `SKYWATCH_TOKEN_FILE` points to another file |
 | `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `run.lock`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `satellite.jpg`, `satellite.json`) |
 | `/var/log/skywatch.log` | cron output (normally only errors) |
 
@@ -118,8 +118,8 @@ if they fail. It refuses to deploy uncommitted changes
 warns when the commit isn't pushed yet. It copies the files into
 `/opt/skywatch`, writes `VERSION`, reinstalls the cron/nginx/logrotate files,
 and runs the live checks. It asks for the ntfy token and topic (hidden input)
-only when they are missing from `/etc/skywatch/ntfy.env`, and stops if the
-configuration is still incomplete. It sends no ntfy message unless
+only when they are missing from `/etc/skywatch/ntfy.env`, and stops before
+copying anything if the configuration is still incomplete. It sends no ntfy message unless
 `SKYWATCH_TEST_NTFY=1` is set. It hooks the status page into the enabled
 nginx site that already includes it, else `default`; set `SKYWATCH_NGINX_SITE`
 to choose another.

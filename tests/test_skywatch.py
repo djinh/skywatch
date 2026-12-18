@@ -171,6 +171,36 @@ class ConfigTests(TempDirs):
         self.write_config(f'# ntfy\nNTFY_TOKEN="{TOKEN}"\n\nexport NTFY_TOPIC=\'{TOPIC}\'\n')
         self.assertEqual(skywatch.load_ntfy_config(), (TOPIC, TOKEN))
 
+    def test_quoted_value_with_trailing_comment(self):
+        self.write_config(f'NTFY_TOKEN="{TOKEN}"  # from the ntfy web app\nNTFY_TOPIC={TOPIC} # alerts\n')
+        self.assertEqual(skywatch.load_ntfy_config(), (TOPIC, TOKEN))
+
+    def test_single_quotes_and_spaces_around_equals(self):
+        self.write_config(f"NTFY_TOKEN = '{TOKEN}'\nNTFY_TOPIC = {TOPIC}\n")
+        self.assertEqual(skywatch.load_ntfy_config(), (TOPIC, TOKEN))
+
+    def test_hash_inside_a_value_is_kept(self):
+        self.write_config(f'NTFY_TOKEN=ab#cd\nNTFY_TOPIC={TOPIC}\nX="a # b"\n')
+        self.assertEqual(skywatch.load_ntfy_config(), (TOPIC, "ab#cd"))
+        self.assertEqual(skywatch.read_env_file(self.config_file)["X"], "a # b")
+
+    def test_byte_order_mark_is_ignored(self):
+        with open(self.config_file, "w", encoding="utf-8") as f:
+            f.write(f"\ufeffNTFY_TOKEN={TOKEN}\nNTFY_TOPIC={TOPIC}\n")
+        self.assertEqual(skywatch.load_ntfy_config(), (TOPIC, TOKEN))
+
+    def test_unterminated_quote_is_an_error(self):
+        self.write_config(f'NTFY_TOKEN="{TOKEN}\nNTFY_TOPIC={TOPIC}\n')
+        with self.assertRaisesRegex(skywatch.ConfigError, "line 1 \\(NTFY_TOKEN\\).*closing") as cm:
+            skywatch.load_ntfy_config()
+        self.assertNotIn(TOKEN, str(cm.exception))
+
+    def test_text_after_closing_quote_is_an_error(self):
+        self.write_config(f'NTFY_TOKEN="{TOKEN}"x\nNTFY_TOPIC={TOPIC}\n')
+        with self.assertRaisesRegex(skywatch.ConfigError, "after the closing quote") as cm:
+            skywatch.load_ntfy_config()
+        self.assertNotIn(TOKEN, str(cm.exception))
+
     def test_env_var_overrides_topic(self):
         os.environ[skywatch.TOPIC_ENV] = "other-topic"
         self.assertEqual(skywatch.load_ntfy_config(), ("other-topic", TOKEN))
@@ -408,6 +438,26 @@ class RunTests(TempDirs):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(len(net.ntfy_calls), 2)
         self.assertNotIn("alert_error", self.latest())
+
+    def test_state_write_failure_after_sent_alert_is_loud(self):
+        net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)))
+        real = skywatch.write_json_atomic
+
+        def failing(path, obj):
+            if path.endswith("state.json"):
+                raise OSError(28, "No space left on device")
+            return real(path, obj)
+
+        with mock.patch.object(skywatch, "write_json_atomic", failing):
+            code, err = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(net.ntfy_calls), 1)
+        self.assertIn("STATE NOT SAVED after the alert for Amsterdam was sent", err)
+        latest_text = self.read(self.www_dir, "latest.json")
+        latest = json.loads(latest_text)
+        self.assertEqual(latest["alert_sent"], ["Amsterdam"])
+        self.assertIn("could not be recorded", latest["state_error"])
+        self.assertNotIn("No space left", latest_text)
 
     def test_alert_network_error_is_not_silent(self):
         net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)),

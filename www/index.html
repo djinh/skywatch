@@ -64,8 +64,10 @@ async function load() {
     // An error run has no per-location results; show it as one card.
     const locs = d.locations || { "": { status: d.status, reason: d.error || d.reason } };
     // A failed alert is retried every run until it goes through; say so on the page.
-    const alertCard = d.alert_error
-      ? `<div class="card"><p class="verdict error">Alert not sent</p><p class="muted">${esc(d.alert_error)}</p></div>` : "";
+    const alertCard = (d.alert_error
+      ? `<div class="card"><p class="verdict error">Alert not sent</p><p class="muted">${esc(d.alert_error)}</p></div>` : "") +
+      (d.state_error
+      ? `<div class="card"><p class="verdict error">Alert state not saved</p><p class="muted">${esc(d.state_error)}</p></div>` : "");
     document.getElementById("locations").innerHTML = alertCard + Object.entries(locs).map(([name, l]) => {
       const cls = l.status in LABEL ? l.status : "none";
       const head = (name ? esc(name) + ": " : "") + esc(LABEL[l.status] || l.status);

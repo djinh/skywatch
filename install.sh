@@ -15,7 +15,8 @@ ETC=/etc/skywatch
 # the enabled site that already includes it, else "default".
 SITE_NAME="${SKYWATCH_NGINX_SITE:-}"
 if [ -z "$SITE_NAME" ]; then
-  SITE_NAME="$(grep -l '^[[:space:]]*include snippets/skywatch.conf;' /etc/nginx/sites-enabled/* 2>/dev/null | head -n 1 | xargs -r basename)"
+  # grep finds nothing on a fresh server: `|| true` keeps pipefail from ending the script here.
+  SITE_NAME="$( { grep -l '^[[:space:]]*include snippets/skywatch.conf;' /etc/nginx/sites-enabled/* 2>/dev/null || true; } | head -n 1 | xargs -r basename)"
   SITE_NAME="${SITE_NAME:-default}"
 fi
 
@@ -36,6 +37,55 @@ if ! command -v cron >/dev/null && ! systemctl list-unit-files cron.service cron
 fi
 python3 -c 'import zoneinfo; zoneinfo.ZoneInfo("Europe/Amsterdam")' || die "Europe/Amsterdam time zone data missing (apt install tzdata)"
 echo "ok: python3 $(python3 -c 'import platform;print(platform.python_version())'), git, nginx, cron, tzdata"
+
+step "ntfy topic and token in $ETC/ntfy.env"
+# Checked before any code is copied, so a missing topic or token can't leave
+# new code in place that fails every cron run. The topic is the alert
+# channel's name and works like a password: it lives only in this root-only
+# file, never in the repo. Neither value is printed.
+install -d -m 700 -o root -g root "$ETC"
+config_has() {  # config_has KEY: is KEY set in ntfy.env, read exactly as skywatch.py reads it?
+  [ -s "$ETC/ntfy.env" ] || return 1
+  local rc=0
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SRC" "$ETC/ntfy.env" "$1" <<'PY' || rc=$?
+import sys
+sys.path.insert(0, sys.argv[1])
+import skywatch
+try:
+    values = skywatch.read_env_file(sys.argv[2])
+except (OSError, ValueError) as e:  # messages name the line and key, never a value
+    print(f"ERROR: cannot read {sys.argv[2]}: {e}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if values.get(sys.argv[3]) else 1)
+PY
+  [ "$rc" -le 1 ] || die "fix $ETC/ntfy.env by hand (see above), then re-run; nothing installed"
+  return "$rc"
+}
+ask_secret() {  # ask_secret KEY PROMPT: append KEY=<hidden input> to ntfy.env
+  local value
+  read -rsp "$2 (input hidden): " value; echo
+  [ -n "$value" ] || die "empty $1"
+  # A last line without a newline would swallow the new key.
+  if [ -s "$ETC/ntfy.env" ] && [ -n "$(tail -c 1 "$ETC/ntfy.env")" ]; then echo >> "$ETC/ntfy.env"; fi
+  ( umask 077; printf '%s=%s\n' "$1" "$value" >> "$ETC/ntfy.env" )
+  echo "$1 saved"
+}
+for key in NTFY_TOKEN NTFY_TOPIC; do
+  if config_has "$key"; then
+    echo "$key already set, leaving it alone"
+  elif [ -t 0 ]; then
+    case $key in
+      NTFY_TOKEN) ask_secret NTFY_TOKEN "Paste the ntfy access token" ;;
+      NTFY_TOPIC) ask_secret NTFY_TOPIC "Type the ntfy topic (letters, digits, - and _; make it long and random)" ;;
+    esac
+  else
+    echo "WARNING: $key missing from $ETC/ntfy.env and no terminal to ask on. Add it there by hand, or re-run in a terminal: sudo bash $SRC/install.sh"
+  fi
+done
+[ -e "$ETC/ntfy.env" ] && chown root:root "$ETC/ntfy.env" && chmod 600 "$ETC/ntfy.env"
+ls -l "$ETC/ntfy.env" 2>/dev/null || true
+PYTHONDONTWRITEBYTECODE=1 python3 "$SRC/skywatch.py" --check-config \
+  || die "ntfy configuration incomplete (see above). Nothing installed; fix $ETC/ntfy.env and re-run"
 
 step "Code in $REPO"
 if [ "$SRC" = "$REPO" ]; then
@@ -81,33 +131,6 @@ step "State and web directories"
 install -d -m 755 "$STATE" "$STATE/www"
 ln -sfn "$REPO/www/index.html" "$STATE/www/index.html"
 echo "$STATE (history, state), $STATE/www (served at /skywatch/)"
-
-step "ntfy topic and token in $ETC/ntfy.env"
-# The topic is the alert channel's name and works like a password: it lives
-# only in this root-only file, never in the repo. Neither value is printed.
-install -d -m 700 -o root -g root "$ETC"
-ask_secret() {  # ask_secret KEY PROMPT: append KEY=<hidden input> to ntfy.env
-  local value
-  read -rsp "$2 (input hidden): " value; echo
-  [ -n "$value" ] || die "empty $1"
-  ( umask 077; printf '%s=%s\n' "$1" "$value" >> "$ETC/ntfy.env" )
-  echo "$1 saved"
-}
-for key in NTFY_TOKEN NTFY_TOPIC; do
-  if [ -s "$ETC/ntfy.env" ] && grep -q "^$key=.\+" "$ETC/ntfy.env"; then
-    echo "$key already set, leaving it alone"
-  elif [ -t 0 ]; then
-    case $key in
-      NTFY_TOKEN) ask_secret NTFY_TOKEN "Paste the ntfy access token" ;;
-      NTFY_TOPIC) ask_secret NTFY_TOPIC "Type the ntfy topic (letters, digits, - and _; make it long and random)" ;;
-    esac
-  else
-    echo "WARNING: $key missing from $ETC/ntfy.env and no terminal to ask on. Add it there by hand, or re-run in a terminal: sudo bash $REPO/install.sh"
-  fi
-done
-[ -e "$ETC/ntfy.env" ] && chown root:root "$ETC/ntfy.env" && chmod 600 "$ETC/ntfy.env"
-ls -l "$ETC/ntfy.env" 2>/dev/null || true
-python3 "$REPO/skywatch.py" --check-config || die "ntfy configuration incomplete (see above). Fix $ETC/ntfy.env and re-run; skywatch exits with an error until then"
 
 step "nginx: /skywatch/ on the port-80 server block of $SITE_NAME"
 install -m 644 "$REPO/deploy/nginx-skywatch.conf" /etc/nginx/snippets/skywatch.conf

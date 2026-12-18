@@ -171,11 +171,10 @@ step "Test 2: live KNMI page (forced run, alerts off)"
 python3 "$REPO/skywatch.py" --force-window --no-alert -v || die "live check failed (see above)"
 
 step "Test 3: status page"
-for host in localhost krakow.funk.org; do
-  printf '%s: page %s, latest.json %s, satellite.jpg %s\n' "$host" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost/skywatch/)" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost/skywatch/latest.json)" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost/skywatch/satellite.jpg)"
+# Follows redirects (the site may send http:// on to https://).
+BASE="${SKYWATCH_PUBLIC_URL:-https://krakow.funk.org/skywatch/}"
+for f in "" latest.json satellite.jpg; do
+  printf '%s%s: %s\n' "$BASE" "$f" "$(curl -sL -o /dev/null -w '%{http_code}' "$BASE$f")"
 done
 
 step "Test 4: ntfy test message"
@@ -189,4 +188,4 @@ echo "installed /etc/cron.d/skywatch (every 10 min, log: /var/log/skywatch.log)"
 
 step "Done"
 echo "Deployed: $(cat "$REPO/VERSION" 2>/dev/null || echo 'version unknown')"
-echo "Status page: http://krakow.funk.org/skywatch/"
+echo "Status page: $BASE"

@@ -83,7 +83,7 @@ satellite download never stops the sky check.
 | `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `run.lock`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `satellite.jpg`, `satellite.json`) |
 | `/var/log/skywatch.log` | cron output (normally only errors) |
 
-Status page: <http://krakow.funk.org/skywatch/>. It shows `latest.json` and
+Status page: <https://krakow.funk.org/skywatch/>. It shows `latest.json` and
 the satellite image, and refreshes every minute.
 
 ## Commands

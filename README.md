@@ -77,7 +77,7 @@ satellite download never stops the sky check.
 | `/opt/skywatch/` | installed copy of this repo (code, page, deploy files), written by `install.sh`; not a git repo |
 | `/opt/skywatch/VERSION` | deployed commit and time, e.g. `5ea4e8e deployed 2026-10-20T21:00:00+02:00` |
 | `/etc/cron.d/skywatch` | copy of `deploy/skywatch.cron` |
-| `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the port-80 server block of `/etc/nginx/sites-available/default` |
+| `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the server's nginx site (on krakow: `/etc/nginx/sites-enabled/krakow`) |
 | `/etc/logrotate.d/skywatch` | copy of `deploy/logrotate-skywatch` |
 | `/etc/skywatch/ntfy.env` | `NTFY_TOPIC=…` and `NTFY_TOKEN=…` (root:root, mode 600, **not** in git). `SKYWATCH_NTFY_TOPIC` in the environment overrides the topic; `SKYWATCH_TOKEN_FILE` points to another file |
 | `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `run.lock`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `satellite.jpg`, `satellite.json`) |
@@ -120,8 +120,9 @@ warns when the commit isn't pushed yet. It copies the files into
 and runs the live checks. It asks for the ntfy token and topic (hidden input)
 only when they are missing from `/etc/skywatch/ntfy.env`, and stops if the
 configuration is still incomplete. It sends no ntfy message unless
-`SKYWATCH_TEST_NTFY=1` is set. The nginx site defaults to `default`; set
-`SKYWATCH_NGINX_SITE` to use another.
+`SKYWATCH_TEST_NTFY=1` is set. It hooks the status page into the enabled
+nginx site that already includes it, else `default`; set `SKYWATCH_NGINX_SITE`
+to choose another.
 
 Running `sudo bash /opt/skywatch/install.sh` reinstalls the system files and
 reruns the tests without changing the code.
@@ -133,5 +134,5 @@ To roll back, check out the earlier commit in the clone and run the installer
 To stop it: `sudo rm /etc/cron.d/skywatch`.
 
 To remove the status page: delete the `include snippets/skywatch.conf;` line
-from `/etc/nginx/sites-available/default`, then run `sudo nginx -t && sudo systemctl reload nginx`. The
+from the nginx site that has it, then run `sudo nginx -t && sudo systemctl reload nginx`. The
 installer keeps a backup of the original file as `/root/nginx-<site>.bak.*`.

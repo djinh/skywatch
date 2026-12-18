@@ -11,7 +11,13 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 REPO=/opt/skywatch
 STATE=/var/lib/skywatch
 ETC=/etc/skywatch
-SITE_NAME="${SKYWATCH_NGINX_SITE:-default}"
+# nginx site to hook the status page into: $SKYWATCH_NGINX_SITE if set, else
+# the enabled site that already includes it, else "default".
+SITE_NAME="${SKYWATCH_NGINX_SITE:-}"
+if [ -z "$SITE_NAME" ]; then
+  SITE_NAME="$(grep -l '^[[:space:]]*include snippets/skywatch.conf;' /etc/nginx/sites-enabled/* 2>/dev/null | head -n 1 | xargs -r basename)"
+  SITE_NAME="${SITE_NAME:-default}"
+fi
 
 step() { printf '\n== %s\n' "$*"; }
 # The clone belongs to a normal user: trust it for these calls only, and never
@@ -105,7 +111,8 @@ python3 "$REPO/skywatch.py" --check-config || die "ntfy configuration incomplete
 
 step "nginx: /skywatch/ on the port-80 server block of $SITE_NAME"
 install -m 644 "$REPO/deploy/nginx-skywatch.conf" /etc/nginx/snippets/skywatch.conf
-SITE="$(readlink -f "/etc/nginx/sites-enabled/$SITE_NAME")" || die "site $SITE_NAME not found"
+[ -e "/etc/nginx/sites-enabled/$SITE_NAME" ] || die "nginx site $SITE_NAME not found in /etc/nginx/sites-enabled; set SKYWATCH_NGINX_SITE"
+SITE="$(readlink -f "/etc/nginx/sites-enabled/$SITE_NAME")"
 if grep -q 'include snippets/skywatch.conf;' "$SITE"; then
   echo "include already present in $SITE"
 else

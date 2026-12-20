@@ -270,6 +270,30 @@ class ConfigTests(TempDirs):
         self.assertEqual(req.get_header("Authorization"), f"Bearer {TOKEN}")
         self.assertEqual(req.data, b"hello")
 
+    def test_test_ntfy_failure_is_one_line_and_nonzero(self):
+        raw = "raw server detail that must stay private"
+        failure = urllib.error.HTTPError(f"{skywatch.NTFY_SERVER}/{TOPIC}", 500, raw, None, None)
+        net = FakeNet(ntfy=failure)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("urllib.request.urlopen", net), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = skywatch.main(["--test-ntfy"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertTrue(err.getvalue().startswith("ntfy test failed: HTTP 500"))
+        for leak in (raw, TOPIC, TOKEN):
+            self.assertNotIn(leak, err.getvalue())
+            self.assertNotIn(leak, out.getvalue())
+
+    def test_test_ntfy_success_still_prints_status(self):
+        net = FakeNet()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("urllib.request.urlopen", net), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = skywatch.main(["--test-ntfy"])
+        self.assertEqual(code, 0)
+        self.assertIn("HTTP 200", out.getvalue())
+
 
 # --- parsing -------------------------------------------------------------------
 
@@ -413,6 +437,37 @@ class RunTests(TempDirs):
         self.assertEqual(self.run_skywatch(net, at(16, 35))[0], 0)
         self.assertEqual(net.ntfy_calls, [])
         self.assertEqual(self.latest()["locations"]["Amsterdam"]["status"], "stale")
+
+    def test_future_observation_sends_nothing(self):
+        net = FakeNet(knmi=html_response(page_at("16:45", **CLEAR_PAGE)))
+        code, err = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 0)
+        self.assertEqual(net.ntfy_calls, [])
+        amsterdam = self.latest()["locations"]["Amsterdam"]
+        self.assertEqual(amsterdam["status"], "stale")
+        self.assertIn("ahead of the clock", amsterdam["reason"])
+        self.assertIn("observation time 2026-12-18T16:45", err)
+        self.assertIn("10 min ahead of the clock", err)
+
+    def test_observation_slightly_ahead_is_decided(self):
+        net = FakeNet(knmi=html_response(page_at("16:38", **CLEAR_PAGE)))
+        code, _ = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(net.ntfy_calls), 1)
+        self.assertEqual(self.latest()["locations"]["Amsterdam"]["status"], "clear")
+
+    def test_bad_alerts_state_is_reset(self):
+        os.makedirs(self.state_dir)
+        with open(os.path.join(self.state_dir, "state.json"), "w") as f:
+            json.dump({"alerts": []}, f)
+        net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)))
+        code, err = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(net.ntfy_calls), 1)
+        self.assertIn("state.json: 'alerts' is not an object; reset to {}", err)
+        state = json.loads(self.read(self.state_dir, "state.json"))
+        self.assertIsInstance(state["alerts"], dict)
+        self.assertEqual(state["alerts"]["Amsterdam"], "2026-12-18")
 
     def test_force_window_never_alerts(self):
         net = FakeNet(knmi=html_response(page_at("11:55", **CLEAR_PAGE)))

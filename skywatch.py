@@ -58,6 +58,7 @@ LOCATIONS = {
 CLEAR_WEER = {"onbewolkt", "licht bewolkt"}
 MIN_ZICHT_M = 20000
 MAX_AGE_MIN = 40
+MAX_FUTURE_MIN = 5  # an observation further ahead of our clock than this is not trusted
 WINDOW_BEFORE_SUNSET = dt.timedelta(hours=1)
 WINDOW_END = dt.time(1, 0)  # 01:00 local, the night after sunset
 
@@ -575,15 +576,22 @@ def _run(args, config, now):
     result.update(observed_at=obs_time.isoformat(timespec="minutes"), age_min=round(age, 1))
     state = load_state()
     alerts = state.setdefault("alerts", {})
+    if not isinstance(alerts, dict):
+        log("state.json: 'alerts' is not an object; reset to {}")
+        alerts = state["alerts"] = {}
     if "last_alert_evening" in state:  # pre-Kootwijk state: that alert was Amsterdam's
         alerts.setdefault("Amsterdam", state.pop("last_alert_evening"))
-    stale = age > MAX_AGE_MIN and not args.ignore_age
+    future = age < -MAX_FUTURE_MIN
+    if future and not args.ignore_age:
+        log(f"observation time {obs_time.isoformat(timespec='minutes')} is {-age:.0f} min ahead of the clock (> {MAX_FUTURE_MIN})")
+    stale = (age > MAX_AGE_MIN or future) and not args.ignore_age
     locations = {}
     for name, cfg in LOCATIONS.items():
         loc = {"stations": {n: stations.get(n) for n in [cfg["primary"]] + cfg["others"]}}
         if stale:
-            loc.update(status="stale", clear=None,
-                       reason=f"observation is {age:.0f} min old (> {MAX_AGE_MIN})")
+            reason = (f"observation time is {-age:.0f} min ahead of the clock (> {MAX_FUTURE_MIN})"
+                      if future else f"observation is {age:.0f} min old (> {MAX_AGE_MIN})")
+            loc.update(status="stale", clear=None, reason=reason)
         else:
             ok, basis, why = decide(stations, cfg["primary"], cfg["others"])
             loc.update(status="clear" if ok else "not_clear", clear=ok, basis=basis, reason=why)
@@ -672,8 +680,12 @@ def main(argv=None):
         print(f"ntfy configuration ok: topic and token set ({TOKEN_FILE})")
         return 0
     if args.test_ntfy:
-        status = ntfy(f"Test message from skywatch on {socket.gethostname()} — alerts are set up.",
-                      config, tags="white_check_mark")
+        try:
+            status = ntfy(f"Test message from skywatch on {socket.gethostname()} — alerts are set up.",
+                          config, tags="white_check_mark")
+        except Exception as e:
+            print(f"ntfy test failed: {describe_error(e)}", file=sys.stderr)
+            return 1
         print(f"ntfy responded HTTP {status}")
         return 0
     return run(args, config)

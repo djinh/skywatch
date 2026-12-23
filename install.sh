@@ -5,18 +5,22 @@
 # deployed commit in /opt/skywatch/VERSION and reinstalls the system files.
 # /opt/skywatch is a plain installed copy, not a repo; history lives on GitHub.
 # It never sends an ntfy message unless SKYWATCH_TEST_NTFY=1 is set.
+# Everything is checked with the clone's own code first (configuration, unit
+# tests, a live run, nginx); if a check fails, the installed version stays.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
-REPO=/opt/skywatch
-STATE=/var/lib/skywatch
-ETC=/etc/skywatch
+ROOT="${SKYWATCH_INSTALL_ROOT:-}"  # only for tests/test_install.py: a directory to install into
+REPO=$ROOT/opt/skywatch
+STATE=$ROOT/var/lib/skywatch
+ETC=$ROOT/etc/skywatch
+NGINX=$ROOT/etc/nginx
 # nginx site to hook the status page into: $SKYWATCH_NGINX_SITE if set, else
 # the enabled site that already includes it, else "default".
 SITE_NAME="${SKYWATCH_NGINX_SITE:-}"
 if [ -z "$SITE_NAME" ]; then
   # grep finds nothing on a fresh server: `|| true` keeps pipefail from ending the script here.
-  SITE_NAME="$( { grep -l '^[[:space:]]*include snippets/skywatch.conf;' /etc/nginx/sites-enabled/* 2>/dev/null || true; } | head -n 1 | xargs -r basename)"
+  SITE_NAME="$( { grep -l '^[[:space:]]*include snippets/skywatch.conf;' "$NGINX"/sites-enabled/* 2>/dev/null || true; } | head -n 1 | xargs -r basename)"
   SITE_NAME="${SITE_NAME:-default}"
 fi
 
@@ -87,7 +91,7 @@ ls -l "$ETC/ntfy.env" 2>/dev/null || true
 PYTHONDONTWRITEBYTECODE=1 python3 "$SRC/skywatch.py" --check-config \
   || die "ntfy configuration incomplete (see above). Nothing installed; fix $ETC/ntfy.env and re-run"
 
-step "Code in $REPO"
+step "Source in $SRC"
 if [ "$SRC" = "$REPO" ]; then
   echo "running from the installed copy: reinstalling system files only, code unchanged ($(cat "$REPO/VERSION" 2>/dev/null || echo 'version unknown'))"
 else
@@ -103,45 +107,31 @@ else
   # Offline tests (saved KNMI page, mocked network): nothing is installed if they fail.
   ( cd "$SRC" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests ) \
     || die "unit tests failed in $SRC; nothing installed"
-
-  mkdir -p "$REPO"
-  # The first installer kept a local repo here. Drop it once GitHub has its commits; otherwise keep a backup.
-  if [ -d "$REPO/.git" ]; then
-    OLD_HEAD="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || true)"
-    if [ -n "$OLD_HEAD" ] && srcgit merge-base --is-ancestor "$OLD_HEAD" HEAD 2>/dev/null; then
-      rm -rf "$REPO/.git"
-      echo "removed old $REPO/.git (its commits are in $SRC)"
-    else
-      BACKUP_GIT="/root/skywatch-git.bak.$(date +%Y%m%d%H%M%S)"
-      mv "$REPO/.git" "$BACKUP_GIT"
-      echo "WARNING: old $REPO/.git has commits not in $SRC; moved it to $BACKUP_GIT"
-    fi
-  fi
-  rm -f "$REPO/.gitignore"
-
-  for f in skywatch.py install.sh README.md www/index.html \
-           deploy/skywatch.cron deploy/nginx-skywatch.conf deploy/logrotate-skywatch; do
-    install -D -m "$( [ "$f" = skywatch.py ] || [ "$f" = install.sh ] && echo 755 || echo 644 )" "$SRC/$f" "$REPO/$f"
-  done
-  printf '%s deployed %s\n' "$VERSION" "$(date -Is)" > "$REPO/VERSION"
-  echo "installed $VERSION"
 fi
 
-step "State and web directories"
-install -d -m 755 "$STATE" "$STATE/www"
-ln -sfn "$REPO/www/index.html" "$STATE/www/index.html"
-echo "$STATE (history, state), $STATE/www (served at /skywatch/)"
+step "Live check (forced run on KNMI's page, alerts off)"
+# With the new code, before it is installed. This also writes run.json, which
+# the new status page needs from the start.
+python3 "$SRC/skywatch.py" --force-window --no-alert -v || die "live check failed (see above); nothing installed"
 
 step "nginx: /skywatch/ on the port-80 server block of $SITE_NAME"
-install -m 644 "$REPO/deploy/nginx-skywatch.conf" /etc/nginx/snippets/skywatch.conf
-[ -e "/etc/nginx/sites-enabled/$SITE_NAME" ] || die "nginx site $SITE_NAME not found in /etc/nginx/sites-enabled; set SKYWATCH_NGINX_SITE"
-SITE="$(readlink -f "/etc/nginx/sites-enabled/$SITE_NAME")"
+[ -e "$NGINX/sites-enabled/$SITE_NAME" ] || die "nginx site $SITE_NAME not found in $NGINX/sites-enabled; set SKYWATCH_NGINX_SITE. Nothing installed"
+SITE="$(readlink -f "$NGINX/sites-enabled/$SITE_NAME")"
+SNIPPET=$NGINX/snippets/skywatch.conf
+OLD_SNIPPET=""
+BACKUP=""
+if [ -e "$SNIPPET" ]; then OLD_SNIPPET="$(mktemp)"; cp -p "$SNIPPET" "$OLD_SNIPPET"; fi
+restore_nginx() {
+  if [ -n "$OLD_SNIPPET" ]; then cp -p "$OLD_SNIPPET" "$SNIPPET"; rm -f "$OLD_SNIPPET"; else rm -f "$SNIPPET"; fi
+  if [ -n "$BACKUP" ]; then cp -p "$BACKUP" "$SITE"; fi
+}
+install -D -m 644 "$SRC/deploy/nginx-skywatch.conf" "$SNIPPET"
 if grep -q 'include snippets/skywatch.conf;' "$SITE"; then
   echo "include already present in $SITE"
 else
-  BACKUP="/root/nginx-$SITE_NAME.bak.$(date +%Y%m%d%H%M%S)"   # outside sites-enabled on purpose
+  BACKUP="$ROOT/root/nginx-$SITE_NAME.bak.$(date +%Y%m%d%H%M%S)"   # outside sites-enabled on purpose
   cp -p "$SITE" "$BACKUP"
-  python3 - "$SITE" <<'PY' || die "left $SITE unchanged (backup not needed). Add 'include snippets/skywatch.conf;' to the right server block by hand, then re-run."
+  python3 - "$SITE" <<'PY' || { restore_nginx; die "left $SITE unchanged, nothing installed. Add 'include snippets/skywatch.conf;' to the right server block by hand, then re-run."; }
 import re, sys
 path = sys.argv[1]
 lines = open(path).read().split("\n")
@@ -174,41 +164,70 @@ lines.insert(at + 1, f"{indent}include snippets/skywatch.conf;  # Amsterdam clea
 open(path, "w").write("\n".join(lines))
 print(f"added include after line {at + 1} of {path}")
 PY
-  if ! nginx -t 2>&1; then
-    cp -p "$BACKUP" "$SITE"
-    die "nginx -t failed; restored $SITE from $BACKUP. Nothing else in nginx was changed."
-  fi
   echo "backup of the original: $BACKUP"
 fi
+if ! nginx -t 2>&1; then
+  restore_nginx
+  die "nginx -t failed; put the previous nginx files back, nothing installed. If it still fails, the fault is elsewhere in nginx's configuration."
+fi
+if [ -n "$OLD_SNIPPET" ]; then rm -f "$OLD_SNIPPET"; fi
 systemctl reload nginx
 echo "nginx reloaded"
 
+step "Code in $REPO"
+if [ "$SRC" != "$REPO" ]; then
+  mkdir -p "$REPO"
+  # Script before page: the page relies on files the script writes.
+  # The first installer kept a local repo here. Drop it once GitHub has its commits; otherwise keep a backup.
+  if [ -d "$REPO/.git" ]; then
+    OLD_HEAD="$(git -C "$REPO" rev-parse HEAD 2>/dev/null || true)"
+    if [ -n "$OLD_HEAD" ] && srcgit merge-base --is-ancestor "$OLD_HEAD" HEAD 2>/dev/null; then
+      rm -rf "$REPO/.git"
+      echo "removed old $REPO/.git (its commits are in $SRC)"
+    else
+      BACKUP_GIT="$ROOT/root/skywatch-git.bak.$(date +%Y%m%d%H%M%S)"
+      mv "$REPO/.git" "$BACKUP_GIT"
+      echo "WARNING: old $REPO/.git has commits not in $SRC; moved it to $BACKUP_GIT"
+    fi
+  fi
+  rm -f "$REPO/.gitignore"
+
+  for f in skywatch.py install.sh README.md www/index.html \
+           deploy/skywatch.cron deploy/nginx-skywatch.conf deploy/logrotate-skywatch; do
+    install -D -m "$( [ "$f" = skywatch.py ] || [ "$f" = install.sh ] && echo 755 || echo 644 )" "$SRC/$f" "$REPO/$f"
+  done
+  printf '%s deployed %s\n' "$VERSION" "$(date -Is)" > "$REPO/VERSION"
+  echo "installed $VERSION"
+fi
+
+step "State and web directories"
+install -d -m 755 "$STATE" "$STATE/www"
+ln -sfn "$REPO/www/index.html" "$STATE/www/index.html"
+echo "$STATE (history, state), $STATE/www (served at /skywatch/)"
+
 step "logrotate"
-install -m 644 "$REPO/deploy/logrotate-skywatch" /etc/logrotate.d/skywatch
+install -m 644 "$REPO/deploy/logrotate-skywatch" "$ROOT/etc/logrotate.d/skywatch"
 echo "ok"
 
 step "Test 1: tonight's window"
 python3 "$REPO/skywatch.py" --window
 
-step "Test 2: live KNMI page (forced run, alerts off)"
-python3 "$REPO/skywatch.py" --force-window --no-alert -v || die "live check failed (see above)"
+step "Test 2: status page"
+BASE="${SKYWATCH_PUBLIC_URL:-}"
+if [ -n "$BASE" ]; then
+  for f in "" latest.json run.json satellite.jpg; do
+    printf '%s: %s\n' "/$f" "$(curl -sL -m 30 -o /dev/null -w '%{http_code}' "${BASE%/}/$f")"
+  done
+else echo "skipped: set SKYWATCH_PUBLIC_URL to the page's address to check it"; fi
 
-step "Test 3: status page"
-# Follows redirects (the site may send http:// on to https://).
-BASE="${SKYWATCH_PUBLIC_URL:-https://krakow.funk.org/skywatch/}"
-for f in "" latest.json satellite.jpg; do
-  printf '%s%s: %s\n' "$BASE" "$f" "$(curl -sL -o /dev/null -w '%{http_code}' "$BASE$f")"
-done
-
-step "Test 4: ntfy test message"
+step "Test 3: ntfy test message"
 if [ "${SKYWATCH_TEST_NTFY:-}" = 1 ]; then python3 "$REPO/skywatch.py" --test-ntfy || echo "WARNING: ntfy test failed"
 else echo "skipped (set SKYWATCH_TEST_NTFY=1 to send one; the configuration was checked above)"; fi
 
 step "cron"
-install -m 644 -o root -g root "$REPO/deploy/skywatch.cron" /etc/cron.d/skywatch
-touch /var/log/skywatch.log
+install -m 644 -o root -g root "$REPO/deploy/skywatch.cron" "$ROOT/etc/cron.d/skywatch"
+touch "$ROOT/var/log/skywatch.log"
 echo "installed /etc/cron.d/skywatch (every 10 min, log: /var/log/skywatch.log)"
 
 step "Done"
 echo "Deployed: $(cat "$REPO/VERSION" 2>/dev/null || echo 'version unknown')"
-echo "Status page: $BASE"

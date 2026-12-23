@@ -681,6 +681,7 @@ class RunTests(TempDirs):
 
     def test_full_disk_alerts_once(self):
         net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)))
+        self.assertFalse(os.path.exists(skywatch.RUN_DIR))  # as after a boot: made when needed
         with self.full_disk():
             for minute in (35, 45, 55):
                 code, err = self.run_skywatch(net, at(16, minute))

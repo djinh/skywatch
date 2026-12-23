@@ -1,6 +1,7 @@
 # Amsterdam clear-sky watch. Installed to /etc/cron.d/skywatch from /opt/skywatch.
-# Runs every 10 minutes all day; the script itself only acts from 1 h before
-# Amsterdam sunset until 01:00 Europe/Amsterdam. Runs as root because the ntfy
+# Runs every 10 minutes all day: each run mirrors the satellite image and writes
+# run.json; the sky is only checked from 1 h before Amsterdam sunset until 01:00
+# Europe/Amsterdam. Runs as root because the ntfy
 # token in /etc/skywatch/ntfy.env is root-only.
 SHELL=/bin/sh
 PATH=/usr/local/bin:/usr/bin:/bin

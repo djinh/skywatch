@@ -87,6 +87,10 @@ web-served `latest.json` and `satellite.json` only get a short description,
 never raw exception text, and the topic and token are never logged. A failing
 satellite download never stops the sky check.
 
+Each request gets 60 seconds in total and each download has a size limit; a
+download that ends early is refused. A redirect from the ntfy server counts as
+a failed alert: following it would send the access token elsewhere.
+
 ## Files on the server
 
 | Path | What |

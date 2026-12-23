@@ -14,6 +14,7 @@ read it.
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import email.utils
 import fcntl
@@ -22,6 +23,7 @@ import json
 import math
 import os
 import re
+import signal
 import socket
 import sys
 import tempfile
@@ -39,6 +41,8 @@ SAT_PAGE = "https://www.knmi.nl/nederland-nu/weer/actueel-weer/satellietbeelden"
 # The image shown on SAT_PAGE. KNMI overwrites it under this name with each new picture.
 SAT_URL = "https://cdn.knmi.nl/knmi/map/page/weer/actueel-weer/satelliet/satlast.jpg"
 SAT_MAX_BYTES = 5_000_000
+PAGE_MAX_BYTES = 5_000_000  # the observations page is under 100 kB
+REQUEST_MAX_S = 60  # for one whole request; urllib's own timeout only limits each wait for data
 NTFY_SERVER = "https://ntfy.sh"
 NTFY_TITLE = "Amsterdam & Kootwijk Sky Watch"
 # KEY=value lines: NTFY_TOPIC (the channel) and NTFY_TOKEN. Root-only, not in git.
@@ -330,10 +334,49 @@ def log(message):
     print(f"{_now():%F %T} skywatch: {message}", file=sys.stderr)
 
 
+@contextlib.contextmanager
+def deadline(seconds):
+    """Raise TimeoutError in the block after `seconds`, whatever it is waiting
+    for. A server that keeps sending a few bytes would otherwise hold a run,
+    and with it the run lock, for as long as it likes."""
+    def expired(signum, frame):
+        raise TimeoutError(f"not finished within {seconds} s")
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def read_body(r, limit):
+    """The response body, or limit + 1 bytes of a longer one. Raises
+    IncompleteRead when the connection ended early, which read(n) doesn't."""
+    data = r.read(limit + 1)
+    promised = r.headers.get("Content-Length") or ""
+    if promised.isdigit() and len(data) < min(int(promised), limit + 1):
+        raise http.client.IncompleteRead(data, int(promised) - len(data))
+    return data
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Turn a redirect into an HTTPError. Following one would hand the access
+    token to another server, and turn the POST into a GET that looks sent."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+NTFY_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def fetch(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        body = r.read()
+    with deadline(REQUEST_MAX_S), urllib.request.urlopen(req, timeout=timeout) as r:
+        body = read_body(r, PAGE_MAX_BYTES)
+        if len(body) > PAGE_MAX_BYTES:
+            raise PageFormatError(f"page is larger than {PAGE_MAX_BYTES} bytes")
         charset = r.headers.get_content_charset() or "utf-8"
     try:
         return body.decode(charset, "replace")
@@ -413,7 +456,7 @@ def ntfy(message, config, tags="star2"):
         f"{NTFY_SERVER}/{topic}", data=message.encode("utf-8"), method="POST",
         headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT,
                  "Title": NTFY_TITLE, "Tags": tags})
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with deadline(REQUEST_MAX_S), NTFY_OPENER.open(req, timeout=30) as r:
         return r.status
 
 
@@ -482,8 +525,9 @@ def mirror_satellite(now):
         headers["If-None-Match"] = meta["etag"]
     try:
         try:
-            with urllib.request.urlopen(urllib.request.Request(SAT_URL, headers=headers), timeout=30) as r:
-                data = r.read(SAT_MAX_BYTES + 1)
+            req = urllib.request.Request(SAT_URL, headers=headers)
+            with deadline(REQUEST_MAX_S), urllib.request.urlopen(req, timeout=30) as r:
+                data = read_body(r, SAT_MAX_BYTES)
                 etag, modified = r.headers.get("ETag"), r.headers.get("Last-Modified")
         except urllib.error.HTTPError as e:
             if e.code != 304:

@@ -7,14 +7,18 @@ Nothing here touches the network, /etc, /var or a real ntfy topic.
 import contextlib
 import datetime as dt
 import http.client
+import http.server
 import io
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
+import urllib.request
 from types import SimpleNamespace
 from unittest import mock
 
@@ -139,6 +143,11 @@ class TempDirs(unittest.TestCase):
             p = mock.patch.object(skywatch, name, value)
             p.start()
             self.addCleanup(p.stop)
+        # ntfy has its own opener (no redirects); send it to the same fake as the rest.
+        p = mock.patch.object(skywatch, "NTFY_OPENER", SimpleNamespace(
+            open=lambda req, timeout: urllib.request.urlopen(req, timeout=timeout)))
+        p.start()
+        self.addCleanup(p.stop)
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
@@ -805,6 +814,115 @@ class SatelliteTests(TempDirs):
         with open(os.path.join(self.www_dir, "satellite.json"), "w") as f:
             f.write("[1, 2")
         self.assertTrue(self.mirror(FakeNet()).startswith("updated"))
+
+
+    def test_cut_off_download_keeps_previous_image_and_etag(self):
+        self.mirror(FakeNet())
+        cut = FakeResponse(JPEG[:50], headers={"ETag": '"e2"', "Content-Length": str(len(JPEG))})
+        self.assertIn("IncompleteRead", self.mirror(FakeNet(sat=cut)))
+        self.assertEqual(self.image(), JPEG)
+        self.assertEqual(self.meta()["etag"], '"e1"')
+
+
+class LocalServerTests(unittest.TestCase):
+    """The real urllib code against a server on this machine."""
+
+    def serve(self, do):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            do_GET = do_POST = do
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("localhost", 0), Handler)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://localhost:{srv.server_port}"
+
+    @staticmethod
+    def trickle(h):
+        try:
+            for _ in range(100):
+                h.wfile.write(b"x")
+                h.wfile.flush()
+                time.sleep(0.05)
+        except OSError:
+            pass  # the client gave up, as it should
+
+    def assert_gives_up(self, do):
+        url = self.serve(do)
+        start = time.monotonic()
+        with mock.patch.object(skywatch, "REQUEST_MAX_S", 0.4), self.assertRaises(OSError) as cm:
+            skywatch.fetch(url)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(skywatch.describe_error(cm.exception), "timed out")
+
+    def test_trickling_body_hits_the_deadline(self):
+        def do(h):
+            h.send_response(200)
+            h.end_headers()
+            self.trickle(h)
+        self.assert_gives_up(do)
+
+    def test_trickling_headers_hit_the_deadline(self):
+        self.assert_gives_up(self.trickle)
+
+    def test_oversized_page_is_refused(self):
+        def do(h):
+            h.send_response(200)
+            h.end_headers()
+            h.wfile.write(b"x" * 2000)
+        url = self.serve(do)
+        with mock.patch.object(skywatch, "PAGE_MAX_BYTES", 1000), self.assertRaises(skywatch.PageFormatError):
+            skywatch.fetch(url)
+
+    def test_cut_off_page_is_refused(self):
+        def do(h):
+            h.send_response(200)
+            h.send_header("Content-Length", "5000")
+            h.end_headers()
+            h.wfile.write(b"x" * 100)
+        with self.assertRaises(http.client.IncompleteRead):
+            skywatch.fetch(self.serve(do))
+
+    def test_ntfy_redirect_is_a_failure_and_the_token_stays_home(self):
+        seen = []
+
+        def elsewhere(h):
+            seen.append(h.headers.get("Authorization"))
+            h.send_response(200)
+            h.end_headers()
+
+        for code in (301, 302, 303, 307, 308):
+            target = self.serve(elsewhere)
+
+            def redirect(h):
+                h.rfile.read(int(h.headers["Content-Length"]))
+                h.send_response(code)
+                h.send_header("Location", target)
+                h.end_headers()
+
+            with self.subTest(code=code), mock.patch.object(skywatch, "NTFY_SERVER", self.serve(redirect)):
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    skywatch.ntfy("hello", (TOPIC, TOKEN))
+                self.assertEqual(cm.exception.code, code)
+                cm.exception.close()
+        self.assertEqual(seen, [])
+
+    def test_ntfy_post_arrives(self):
+        seen = []
+
+        def do(h):
+            seen.append((h.command, h.path, h.headers["Authorization"],
+                         h.rfile.read(int(h.headers["Content-Length"]))))
+            h.send_response(200)
+            h.end_headers()
+
+        with mock.patch.object(skywatch, "NTFY_SERVER", self.serve(do)):
+            self.assertEqual(skywatch.ntfy("hello", (TOPIC, TOKEN)), 200)
+        self.assertEqual(seen, [("POST", f"/{TOPIC}", f"Bearer {TOKEN}", b"hello")])
 
 
 class WriteAtomicTests(unittest.TestCase):

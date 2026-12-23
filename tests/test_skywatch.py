@@ -139,6 +139,7 @@ class TempDirs(unittest.TestCase):
         self.config_file = os.path.join(self.tmp.name, "ntfy.env")
         self.write_config(f"NTFY_TOKEN={TOKEN}\nNTFY_TOPIC={TOPIC}\n")
         for name, value in (("STATE_DIR", self.state_dir), ("WWW_DIR", self.www_dir),
+                            ("RUN_DIR", os.path.join(self.tmp.name, "run")),
                             ("TOKEN_FILE", self.config_file)):
             p = mock.patch.object(skywatch, name, value)
             p.start()
@@ -361,6 +362,14 @@ class ParseTests(unittest.TestCase):
     def test_missing_column(self):
         with self.assertRaisesRegex(skywatch.PageFormatError, "header"):
             skywatch.parse_page(load_fixture().replace(">Zicht<br>", ">Uitzicht<br>"))
+
+
+    def test_visibility_in_another_unit_is_a_format_error(self):
+        page = load_fixture()
+        self.assertEqual(page.count(">Zicht<br>(m)<"), 1)
+        for unit in ("(km)", ""):
+            with self.subTest(unit=unit), self.assertRaisesRegex(skywatch.PageFormatError, "metres"):
+                skywatch.parse_page(page.replace(">Zicht<br>(m)<", f">Zicht<br>{unit}<"))
 
 
 class DecideTests(unittest.TestCase):
@@ -659,6 +668,58 @@ class RunTests(TempDirs):
         self.assertEqual(latest["alert_sent"], ["Amsterdam"])
         self.assertIn("could not be recorded", latest["state_error"])
         self.assertNotIn("No space left", latest_text)
+
+    def full_disk(self, *also):
+        """Writes below STATE_DIR (and `also`) fail as on a full disk."""
+        real = skywatch.write_atomic
+
+        def failing(path, data):
+            if path.startswith((self.state_dir, *also)):
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+        return mock.patch.object(skywatch, "write_atomic", failing)
+
+    def test_full_disk_alerts_once(self):
+        net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)))
+        with self.full_disk():
+            for minute in (35, 45, 55):
+                code, err = self.run_skywatch(net, at(16, minute))
+                self.assertEqual(code, 1)
+                self.assertIn("could not be saved", err)
+        self.assertEqual(len(net.ntfy_calls), 1)
+        # With room again the note moves into state.json at the next save.
+        net.routes[skywatch.KNMI_URL] = html_response(page_at("17:00", Schiphol=("onbewolkt", 35000),
+                                                              Deelen=("onbewolkt", 35000)))
+        self.assertEqual(self.run_skywatch(net, at(17, 5)), (0, ""))
+        self.assertEqual(self.latest()["alert_sent"], ["Kootwijk"])
+        state = json.loads(self.read(self.state_dir, "state.json"))
+        self.assertEqual(state["alerts"], {"Amsterdam": "2026-12-18", "Kootwijk": "2026-12-18"})
+        self.assertFalse(os.path.exists(os.path.join(skywatch.RUN_DIR, "state.json")))
+
+    def test_nowhere_to_save_the_state_is_loud(self):
+        net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)))
+        with self.full_disk(skywatch.RUN_DIR):
+            code, err = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 1)
+        self.assertIn("STATE NOT SAVED", err)
+
+    def test_old_note_in_run_dir_changes_nothing(self):
+        os.makedirs(self.state_dir)
+        skywatch.write_json_atomic(os.path.join(self.state_dir, "state.json"), {"alerts": {"Amsterdam": "2026-12-18"}})
+        for spare in ({"alerts": {"Amsterdam": "2026-12-10", "Kootwijk": 5}}, {"alerts": []}, []):
+            skywatch.write_json_atomic(os.path.join(skywatch.RUN_DIR, "state.json"), spare)
+            self.assertEqual(skywatch.load_state()["alerts"], {"Amsterdam": "2026-12-18"})
+
+    def test_saved_page_in_the_window_sends_no_alert(self):
+        saved = os.path.join(self.tmp.name, "saved.html")
+        with open(saved, "w", encoding="utf-8") as f:
+            f.write(page_at("09:00", **CLEAR_PAGE))
+        net = FakeNet()
+        code, _ = self.run_skywatch(net, at(16, 35), args(html=saved, ignore_age=True))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.latest()["locations"]["Amsterdam"]["status"], "clear")
+        self.assertEqual(net.requests, [])
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "state.json")))
 
     def test_alert_network_error_is_not_silent(self):
         net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)),

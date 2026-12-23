@@ -51,6 +51,7 @@ TOPIC_ENV = "SKYWATCH_NTFY_TOPIC"  # overrides NTFY_TOPIC from TOKEN_FILE
 TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # what ntfy accepts as a topic name
 STATE_DIR = os.environ.get("SKYWATCH_STATE_DIR", "/var/lib/skywatch")
 WWW_DIR = os.environ.get("SKYWATCH_WWW_DIR", "/var/lib/skywatch/www")
+RUN_DIR = os.environ.get("SKYWATCH_RUN_DIR", "/run/skywatch")  # in memory: works with a full disk
 
 # Each location is decided by its primary station; if that has no Weer value,
 # a strict majority of `others` decides. Kootwijk has no fallback stations.
@@ -213,6 +214,8 @@ def parse_page(text: str):
         i_station, i_weer, i_zicht = (header.index(k) for k in ("station", "weer", "zicht"))
     except ValueError:
         raise PageFormatError(f"unexpected table header: {p.rows[0]!r}") from None
+    if not re.search(r"\(m\)$", p.rows[0][i_zicht]):  # in km, every reading would look like fog
+        raise PageFormatError(f"visibility is not in metres: {p.rows[0][i_zicht]!r}")
     stations = {}
     for row in p.rows[1:]:
         if len(row) <= i_station:
@@ -554,7 +557,32 @@ def mirror_satellite(now):
 
 
 def load_state():
-    return _read_json(os.path.join(STATE_DIR, "state.json"))
+    """The saved state, plus any alerts that could only be noted in RUN_DIR."""
+    state = _read_json(os.path.join(STATE_DIR, "state.json"))
+    spare = _read_json(os.path.join(RUN_DIR, "state.json")).get("alerts")
+    alerts = state.setdefault("alerts", {})
+    if isinstance(spare, dict) and isinstance(alerts, dict):
+        for name, evening in spare.items():
+            if isinstance(evening, str) and evening > str(alerts.get(name) or ""):
+                alerts[name] = evening
+    return state
+
+
+def save_state(state):
+    """Save the state in STATE_DIR or, when that fails (full disk), in RUN_DIR,
+    so that an alert that went out isn't sent again. Returns None, or what went
+    wrong in STATE_DIR; raises OSError only when neither place works."""
+    spare = os.path.join(RUN_DIR, "state.json")
+    try:
+        write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
+    except OSError as e:
+        write_json_atomic(spare, state)
+        return f"{type(e).__name__}: {e}"
+    try:
+        os.unlink(spare)
+    except OSError:
+        pass
+    return None
 
 
 def record(result):
@@ -711,10 +739,10 @@ def _run(args, config, now):
         locations[name] = loc
     result["locations"] = locations
 
-    # Alerts only inside the real window, so a manual --force-window test can
-    # never use up tonight's alerts.
+    # Alerts only inside the real window and from the live page, so a test with
+    # --html, or --force-window by day, can't send one or use up tonight's.
     newly = [n for n, loc in locations.items() if loc["clear"] and not loc["alerted_this_evening"]]
-    if newly and win and not args.no_alert and not args.dry_run:
+    if newly and win and not (args.no_alert or args.dry_run or args.html):
         label = {"clear": "clear", "not_clear": "not clear", "stale": "no fresh data", "no_data": "no usable data"}
         msg = "\n".join(
             [f"Clear sky over {' and '.join(newly)}."]
@@ -740,7 +768,10 @@ def _run(args, config, now):
             result["alert_sent"] = newly
             state_changed = False  # saved here, with the alert
             try:
-                write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
+                failed = save_state(state)
+                if failed:
+                    log(f"state.json could not be saved ({failed}); the alert is noted in {RUN_DIR} instead")
+                    status = 1
             except OSError as e:
                 # The alert went out, but without the saved state the next run
                 # would send it again (every 10 minutes until this is fixed).
@@ -752,13 +783,19 @@ def _run(args, config, now):
                 status = 1
     if state_changed:  # only the count of checks without data: losing it delays a warning, no more
         try:
-            write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
+            failed = save_state(state)
         except OSError as e:
-            log(f"state.json could not be saved: {type(e).__name__}: {e}")
+            failed = f"{type(e).__name__}: {e}"
+        if failed:
+            log(f"state.json could not be saved: {failed}")
             status = 1
 
     if not args.dry_run:
-        record(result)
+        try:
+            record(result)
+        except OSError as e:
+            log(f"the result could not be saved: {type(e).__name__}: {e}")
+            status = 1
     if args.verbose or args.dry_run:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     return status
@@ -771,7 +808,7 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true",
                     help="print the result; write nothing, send nothing, need no ntfy config")
     ap.add_argument("--ignore-age", action="store_true", help="don't skip old observations (for --html)")
-    ap.add_argument("--html", help="parse this saved KNMI page instead of fetching")
+    ap.add_argument("--html", help="parse this saved KNMI page instead of fetching; sends no alert")
     ap.add_argument("--no-satellite", action="store_true", help="don't mirror the KNMI satellite image")
     ap.add_argument("--check-config", action="store_true",
                     help="check that the ntfy topic and token are configured, send nothing, and exit")

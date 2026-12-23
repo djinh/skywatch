@@ -2,7 +2,7 @@
 
 Checks KNMI's live station observations on evenings and sends an ntfy push when
 the sky over Amsterdam or Kootwijk is clear: at most one per location per
-evening. The status page also shows KNMI's latest satellite image. Runs on krakow.funk.org (moved from black.funk.org on 2026-10-20).
+evening. The status page also shows KNMI's latest satellite image.
 Code: <https://github.com/djinh/skywatch>.
 
 ## What it does
@@ -102,13 +102,14 @@ a failed alert: following it would send the access token elsewhere.
 | `/opt/skywatch/` | installed copy of this repo (code, page, deploy files), written by `install.sh`; not a git repo |
 | `/opt/skywatch/VERSION` | deployed commit and time, e.g. `5ea4e8e deployed 2026-10-20T21:00:00+02:00` |
 | `/etc/cron.d/skywatch` | copy of `deploy/skywatch.cron` |
-| `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the server's nginx site (on krakow: `/etc/nginx/sites-enabled/krakow`) |
-| `/etc/logrotate.d/skywatch` | copy of `deploy/logrotate-skywatch` |
+| `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the nginx site that serves the status page |
+| `/etc/logrotate.d/skywatch` | copy of `deploy/logrotate-skywatch`: rotates the log and `history.jsonl` monthly and keeps 12 months, so older readings are deleted |
 | `/etc/skywatch/ntfy.env` | `NTFY_TOPIC=…` and `NTFY_TOKEN=…` (root:root, mode 600, **not** in git). Shell-style: `KEY=value`, optional `export`, matching quotes, ` # comments`. `SKYWATCH_NTFY_TOPIC` in the environment overrides the topic; `SKYWATCH_TOKEN_FILE` points to another file |
 | `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `run.lock`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `run.json`, `satellite.jpg`, `satellite.json`) |
+| `/run/skywatch/state.json` | only after an alert that `state.json` couldn't record; the script creates the directory when it needs it |
 | `/var/log/skywatch.log` | cron output (normally only errors) |
 
-Status page: <https://krakow.funk.org/skywatch/>. It shows `latest.json` and
+The status page is served at `/skywatch/`. It shows `latest.json` and
 the satellite image, and refreshes every minute.
 
 ## Commands
@@ -125,7 +126,8 @@ tail -n 5 /var/lib/skywatch/history.jsonl
 `--html FILE` (parse a saved page) never sends an alert, and `--force-window`
 sends none outside the window, so neither can use up tonight's. Inside the
 window `--force-window` is an ordinary run; add `--no-alert` to be sure.
-To allow more alerts tonight, delete `/var/lib/skywatch/state.json`.
+To allow more alerts tonight, delete `/var/lib/skywatch/state.json` and, if it
+exists, `/run/skywatch/state.json`.
 
 ## Changing it
 
@@ -140,12 +142,15 @@ sudo bash install.sh        # from the clone
 cat /opt/skywatch/VERSION   # what is running now
 ```
 
-The installer is safe to re-run. It runs the unit tests and installs nothing
-if they fail. It refuses to deploy uncommitted changes
+The installer is safe to re-run. Before it installs anything it checks, with
+the clone's own code, the configuration, the unit tests, a live run on KNMI's
+page (alerts off; this updates the page's data) and `nginx -t`. If one fails, the
+installed version stays and the previous nginx files are put back. It refuses to deploy uncommitted changes
 (override with `SKYWATCH_ALLOW_DIRTY=1`, which marks `VERSION` as `-dirty`) and
-warns when the commit isn't pushed yet. It copies the files into
-`/opt/skywatch`, writes `VERSION`, reinstalls the cron/nginx/logrotate files,
-and runs the live checks. It asks for the ntfy token and topic (hidden input)
+warns when the commit isn't pushed yet. It then copies the files into
+`/opt/skywatch`, the script before the page, writes `VERSION` and reinstalls
+the cron and logrotate files. With `SKYWATCH_PUBLIC_URL` set to the page's
+address it also checks that the page answers. It asks for the ntfy token and topic (hidden input)
 only when they are missing from `/etc/skywatch/ntfy.env`, and stops before
 copying anything if the configuration is still incomplete. It sends no ntfy message unless
 `SKYWATCH_TEST_NTFY=1` is set. It hooks the status page into the enabled
@@ -153,7 +158,8 @@ nginx site that already includes it, else `default`; set `SKYWATCH_NGINX_SITE`
 to choose another.
 
 Running `sudo bash /opt/skywatch/install.sh` reinstalls the system files and
-reruns the tests without changing the code.
+repeats the live checks without changing the code. It doesn't run the unit
+tests, which aren't installed.
 
 To roll back, check out the earlier commit in the clone and run the installer
 (it deploys whatever `HEAD` is):

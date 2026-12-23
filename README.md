@@ -33,13 +33,21 @@ Code: <https://github.com/djinh/skywatch>.
 4. **Decision.** Clear when Schiphol's Weer is `onbewolkt` or `licht bewolkt`
    **and** Schiphol's Zicht is at least 20000 m. If Schiphol has no Weer value,
    the other four stations vote, each applying the same test to its own
-   values. It counts as clear when at least 3 of the 4 pass, and a station with
-   missing data counts as not passing. If Schiphol has a Weer value but no Zicht,
-   the result is not clear.
+   values. It counts as clear when at least 3 of the 4 pass; a station with
+   missing data never counts as passing.
+
+   When the data needed to tell is missing, the result is `no_data`, not "not
+   clear": stations without data could have made the majority, or Weer is clear
+   but Zicht is empty.
 
    **Kootwijk** uses Deelen (about 15 km away) with the same test. It has no
-   fallback stations: if Deelen has no Weer value, Kootwijk is not clear. The
+   fallback stations: if Deelen has no Weer value, the result is `no_data`. The
    window is Amsterdam's for both (Kootwijk's sunset is about 4 minutes earlier).
+   **Missing stations.** An empty cell is an ordinary gap. A station whose row
+   is gone (renamed or dropped by KNMI), or a primary station without a usable
+   reading for 18 checks in a row (3 hours), is a fault: it is logged
+   (`STATION DATA MISSING …`), shown on the status page and makes the run exit
+   with status 1. The checks and the vote carry on with what is left.
 5. **Record.** Writes `/var/lib/skywatch/www/latest.json` and appends the same
    record to `/var/lib/skywatch/history.jsonl`, with one entry per location
    under `locations`.
@@ -62,7 +70,7 @@ in the config file, and subscribe to it in the ntfy app.
 | Exit | Meaning |
 |---|---|
 | 0 | ran normally (including outside the window) |
-| 1 | the KNMI page couldn't be fetched or read, an alert failed, an alert was sent but `state.json` couldn't be saved (`STATE NOT SAVED …`: later runs repeat it until fixed), or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
+| 1 | the KNMI page couldn't be fetched or read, station data is missing (see *Missing stations*), an alert failed, an alert was sent but `state.json` couldn't be saved (`STATE NOT SAVED …`: later runs repeat it until fixed), or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
 | 2 | the ntfy configuration is missing or invalid; nothing was checked |
 
 Details go to stderr (cron appends them to `/var/log/skywatch.log`). The

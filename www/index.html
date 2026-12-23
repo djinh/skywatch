@@ -19,7 +19,7 @@
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
   .verdict { font-size:1.75rem; font-weight:650; margin:0; }
   .clear { color:var(--clear); } .not_clear { color:var(--cloudy); }
-  .stale, .none { color:var(--idle); } .error { color:var(--err); }
+  .stale, .no_data, .none { color:var(--idle); } .error { color:var(--err); }
   .muted { color:var(--muted); font-size:.9rem; }
   table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
   th, td { text-align:left; padding:8px 4px; border-bottom:1px solid var(--line); }
@@ -51,7 +51,7 @@
   <p class="muted">Data: KNMI waarnemingen (checked every 10 min from 1 h before sunset until 01:00) and <a href="https://www.knmi.nl/nederland-nu/weer/actueel-weer/satellietbeelden">satellietbeelden</a> (checked every 10 min, all day). This page refreshes every minute.</p>
 </main>
 <script>
-const LABEL = { clear: "Clear sky", not_clear: "Not clear", stale: "Stale reading", error: "Error" };
+const LABEL = { clear: "Clear sky", not_clear: "Not clear", stale: "Stale reading", no_data: "No data", error: "Error" };
 const fmt = s => s ? new Date(s).toLocaleString("nl-NL", { timeZone: "Europe/Amsterdam",
   day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "–";
 const esc = s => String(s ?? "–").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
@@ -67,12 +67,14 @@ async function load() {
     const alertCard = (d.alert_error
       ? `<div class="card"><p class="verdict error">Alert not sent</p><p class="muted">${esc(d.alert_error)}</p></div>` : "") +
       (d.state_error
-      ? `<div class="card"><p class="verdict error">Alert state not saved</p><p class="muted">${esc(d.state_error)}</p></div>` : "");
+      ? `<div class="card"><p class="verdict error">Alert state not saved</p><p class="muted">${esc(d.state_error)}</p></div>` : "") +
+      (d.problems
+      ? `<div class="card"><p class="verdict error">Station data missing</p><p class="muted">${esc(d.problems.join(" "))}</p></div>` : "");
     document.getElementById("locations").innerHTML = alertCard + Object.entries(locs).map(([name, l]) => {
       const cls = l.status in LABEL ? l.status : "none";
       const head = (name ? esc(name) + ": " : "") + esc(LABEL[l.status] || l.status);
       const rows = Object.entries(l.stations || {}).map(([n, s]) =>
-        `<tr><td>${esc(n)}</td><td>${esc(s && s.weer)}</td><td class="num">${esc(s && s.zicht_m)}</td></tr>`).join("");
+        `<tr><td>${esc(n)}</td><td>${esc(s ? s.weer : "not in KNMI's table")}</td><td class="num">${esc(s && s.zicht_m)}</td></tr>`).join("");
       return `<div class="card"><p class="verdict ${cls}">${head}</p><p class="muted">${esc(l.reason || "")}</p>` +
         (rows ? `<table><thead><tr><th>Station</th><th>Weer</th><th class="num">Zicht (m)</th></tr></thead><tbody>${rows}</tbody></table>` : "") +
         `</div>`;

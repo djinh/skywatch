@@ -40,6 +40,11 @@ Code: <https://github.com/djinh/skywatch>.
    clear": stations without data could have made the majority, or Weer is clear
    but Zicht is empty.
 
+   Any other Weer text counts as "not clear". That includes texts such as
+   `droog na regen` (dry after rain), which say nothing about the clouds, so an
+   alert for a sky that clears after rain can be up to about an hour late. This
+   is deliberate.
+
    **Kootwijk** uses Deelen (about 15 km away) with the same test. It has no
    fallback stations: if Deelen has no Weer value, the result is `no_data`. The
    window is Amsterdam's for both (Kootwijk's sunset is about 4 minutes earlier).

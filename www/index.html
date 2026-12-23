@@ -56,11 +56,45 @@ const fmt = s => s ? new Date(s).toLocaleString("nl-NL", { timeZone: "Europe/Ams
   day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "–";
 const esc = s => String(s ?? "–").replace(/[&<>"]/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[c]));
 
+const MAX_GAP_MIN = 25;  // runs come every 10 minutes: two missed ones and some slack
+
+// Can the last reading still be shown as current? `d` is latest.json, `run` is
+// run.json (written by every run, all day); either is null when missing.
+// Returns { old, alarm, since }: `alarm` is set when the checks have stopped.
+function freshness(d, run, now) {
+  const fresh = s => (now - new Date(s)) / 60000 <= MAX_GAP_MIN;  // false for a missing or bad time
+  const reading = d ? d.checked_at : null;
+  if (!run || !fresh(run.run_at))
+    return { old: true, alarm: "The checks have stopped", since: run ? run.run_at : reading };
+  if (run.error) return { old: true, alarm: run.error, since: reading };
+  const inWindow = now >= new Date(run.window.start) && now < new Date(run.window.end);
+  const current = reading != null && fresh(reading);
+  // At the start of the window the last reading is still last night's: allow the first run its time.
+  if (inWindow && !current && !fresh(run.window.start))
+    return { old: true, alarm: "The sky checks are failing", since: reading };
+  return { old: !(inWindow && current), alarm: null, since: reading };
+}
+
+async function getJson(name) {
+  const r = await fetch(name + "?" + Date.now(), { cache: "no-store" });
+  if (!r.ok && r.status !== 404) throw new Error("HTTP " + r.status);
+  // The server's clock, so a wrong clock on this device can't raise or hide an alarm.
+  const date = new Date(r.headers.get("Date") || NaN);
+  return { data: r.ok ? await r.json() : null, now: isNaN(date) ? new Date() : date };
+}
+
 async function load() {
   try {
-    const r = await fetch("latest.json?" + Date.now(), { cache: "no-store" });
-    if (!r.ok) throw new Error(r.status === 404 ? "No reading yet" : "HTTP " + r.status);
-    const d = await r.json();
+    const [{ data: d0, now }, { data: run }] = await Promise.all([getJson("latest.json"), getJson("run.json")]);
+    const f = freshness(d0, run, now);
+    const stopCard = f.alarm
+      ? `<div class="card"><p class="verdict error">No check since ${esc(fmt(f.since))}</p><p class="muted">${esc(f.alarm)}</p></div>` : "";
+    if (!d0) {
+      document.getElementById("locations").innerHTML = stopCard +
+        `<div class="card"><p class="verdict none">No reading yet</p></div>`;
+      return;
+    }
+    const d = d0;
     // An error run has no per-location results; show it as one card.
     const locs = d.locations || { "": { status: d.status, reason: d.error || d.reason } };
     // A failed alert is retried every run until it goes through; say so on the page.
@@ -70,12 +104,14 @@ async function load() {
       ? `<div class="card"><p class="verdict error">Alert state not saved</p><p class="muted">${esc(d.state_error)}</p></div>` : "") +
       (d.problems
       ? `<div class="card"><p class="verdict error">Station data missing</p><p class="muted">${esc(d.problems.join(" "))}</p></div>` : "");
-    document.getElementById("locations").innerHTML = alertCard + Object.entries(locs).map(([name, l]) => {
-      const cls = l.status in LABEL ? l.status : "none";
-      const head = (name ? esc(name) + ": " : "") + esc(LABEL[l.status] || l.status);
+    document.getElementById("locations").innerHTML = stopCard + alertCard + Object.entries(locs).map(([name, l]) => {
+      const cls = l.status in LABEL && !f.old ? l.status : "none";
+      const label = esc(LABEL[l.status] || l.status);
+      const head = (name ? esc(name) + ": " : "") + (f.old ? `last reading ${esc(fmt(d.checked_at))}` : label);
+      const was = f.old ? `<b>${label}</b> at that time. ` : "";
       const rows = Object.entries(l.stations || {}).map(([n, s]) =>
         `<tr><td>${esc(n)}</td><td>${esc(s ? s.weer : "not in KNMI's table")}</td><td class="num">${esc(s && s.zicht_m)}</td></tr>`).join("");
-      return `<div class="card"><p class="verdict ${cls}">${head}</p><p class="muted">${esc(l.reason || "")}</p>` +
+      return `<div class="card"><p class="verdict ${cls}">${head}</p><p class="muted">${was}${esc(l.reason || "")}</p>` +
         (rows ? `<table><thead><tr><th>Station</th><th>Weer</th><th class="num">Zicht (m)</th></tr></thead><tbody>${rows}</tbody></table>` : "") +
         `</div>`;
     }).join("");

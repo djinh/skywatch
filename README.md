@@ -51,6 +51,15 @@ Code: <https://github.com/djinh/skywatch>.
 5. **Record.** Writes `/var/lib/skywatch/www/latest.json` and appends the same
    record to `/var/lib/skywatch/history.jsonl`, with one entry per location
    under `locations`.
+   **Heartbeat.** Every run, all day, first writes
+   `/var/lib/skywatch/www/run.json`: when it started, the window it is in or
+   that comes next, and an `error` if the ntfy configuration kept it from
+   checking anything. The page compares it with the clock: no run for 25
+   minutes, a configuration error, or no new reading for 25 minutes inside the
+   window shows a red "No check since …". The last reading is only shown as
+   the current state inside the window while it is fresh; otherwise it is
+   greyed and labelled with its time. An outside monitor can watch the same
+   file: alarm when `run_at` is over 25 minutes old or `error` is set.
 6. **Alert.** When a location is clear and has had no alert yet this evening,
    POSTs to the ntfy topic configured in `/etc/skywatch/ntfy.env` on
    `https://ntfy.sh`, with the bearer token and the title "Amsterdam & Kootwijk
@@ -88,7 +97,7 @@ satellite download never stops the sky check.
 | `/etc/nginx/snippets/skywatch.conf` | copy of `deploy/nginx-skywatch.conf`, included from the server's nginx site (on krakow: `/etc/nginx/sites-enabled/krakow`) |
 | `/etc/logrotate.d/skywatch` | copy of `deploy/logrotate-skywatch` |
 | `/etc/skywatch/ntfy.env` | `NTFY_TOPIC=…` and `NTFY_TOKEN=…` (root:root, mode 600, **not** in git). Shell-style: `KEY=value`, optional `export`, matching quotes, ` # comments`. `SKYWATCH_NTFY_TOPIC` in the environment overrides the topic; `SKYWATCH_TOKEN_FILE` points to another file |
-| `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `run.lock`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `satellite.jpg`, `satellite.json`) |
+| `/var/lib/skywatch/` | `state.json`, `history.jsonl`, `run.lock`, `www/` (served at `/skywatch/`: `index.html`, `latest.json`, `run.json`, `satellite.jpg`, `satellite.json`) |
 | `/var/log/skywatch.log` | cron output (normally only errors) |
 
 Status page: <https://krakow.funk.org/skywatch/>. It shows `latest.json` and
@@ -115,6 +124,7 @@ next install overwrites it. Work in a clone of the repository on the server, the
 
 ```sh
 python3 -m unittest discover -s tests   # offline: saved KNMI page, mocked network and clock
+# the tests of the page's script need `pip install mini-racer`; they are skipped without it
 git commit -am "..." && git push
 sudo bash install.sh        # from the clone
 cat /opt/skywatch/VERSION   # what is running now

@@ -58,6 +58,7 @@ LOCATIONS = {
 CLEAR_WEER = {"onbewolkt", "licht bewolkt"}
 MIN_ZICHT_M = 20000
 MAX_AGE_MIN = 40
+NO_DATA_RUNS = 18  # so many checks in a row without a usable primary reading (3 h) is a fault, not a gap
 MAX_FUTURE_MIN = 5  # an observation further ahead of our clock than this is not trusted
 WINDOW_BEFORE_SUNSET = dt.timedelta(hours=1)
 WINDOW_END = dt.time(1, 0)  # 01:00 local, the night after sunset
@@ -235,22 +236,50 @@ def _clear(st):
 
 
 def decide(stations, primary, others):
-    """Return (is_clear, basis, explanation)."""
+    """Return (is_clear, basis, explanation). is_clear is None when the data
+    needed to tell is missing: "don't know" must not read as "not clear"."""
     s = stations.get(primary)
     if s and s.get("weer"):
         if s.get("zicht_m") is None:
-            return False, primary, f"{primary}: '{s['weer']}' but no visibility value"
+            # Clouds alone settle "not clear"; a clear sky also needs the visibility.
+            return (None if s["weer"] in CLEAR_WEER else False), primary, \
+                f"{primary}: '{s['weer']}' but no visibility value"
         ok = _clear(s)
         return ok, primary, f"{primary}: {s['weer']}, zicht {s['zicht_m']} m"
+    lacking = f"{primary} has no cloud value" if s else f"{primary} is not in KNMI's table"
     if not others:
-        return False, primary, f"{primary} has no cloud value"
+        return None, primary, lacking
     votes = {n: _clear(stations.get(n)) for n in others}
     usable = {n: v for n, v in votes.items() if v is not None}
     yes = sum(usable.values())
     detail = ", ".join(f"{n}={'clear' if v else 'not clear' if v is False else 'n/a'}"
                        for n, v in votes.items())
-    ok = yes > len(others) / 2  # strict majority of all of them, so 3 of 4
-    return ok, "majority", f"{primary} has no cloud value; {yes}/{len(others)} others clear ({detail})"
+    half = len(others) / 2
+    ok = yes > half  # strict majority of all of them, so 3 of 4
+    if not ok and yes + len(others) - len(usable) > half:
+        ok = None  # the stations without data could have made the majority
+    return ok, "majority", f"{lacking}; {yes}/{len(others)} others clear ({detail})"
+
+
+def missing_stations(stations):
+    """The configured stations that have no row at all in KNMI's table: renamed
+    or dropped, which doesn't pass by itself the way an empty cell does."""
+    wanted = [n for cfg in LOCATIONS.values() for n in [cfg["primary"]] + cfg["others"]]
+    return [n for n in wanted if n not in stations]
+
+
+def count_no_data(state, stations):
+    """Count, per primary station, the checks in a row without a usable reading.
+    Returns (whether `state` changed, [stations at or over NO_DATA_RUNS])."""
+    old = state.get("no_data_runs")
+    old = old if isinstance(old, dict) else {}
+    new = {}
+    for cfg in LOCATIONS.values():
+        n = cfg["primary"]
+        if _clear(stations.get(n)) is None:
+            new[n] = (old[n] if isinstance(old.get(n), int) else 0) + 1
+    state["no_data_runs"] = new
+    return new != old, [n for n, runs in new.items() if runs >= NO_DATA_RUNS]
 
 
 # --- I/O helpers ------------------------------------------------------------
@@ -510,8 +539,8 @@ def run_lock():
 # --- main -------------------------------------------------------------------
 
 def run(args, config=None):
-    """One check. Returns the exit status: 0 fine, 1 KNMI unreadable, alert
-    failed or another run busy. `config` is (topic, token); None only for
+    """One check. Returns the exit status: 0 fine, 1 KNMI unreadable, station
+    data missing, alert failed or another run busy. `config` is (topic, token); None only for
     runs that send nothing."""
     now = _now()
     lock = None
@@ -585,6 +614,21 @@ def _run(args, config, now):
     if future and not args.ignore_age:
         log(f"observation time {obs_time.isoformat(timespec='minutes')} is {-age:.0f} min ahead of the clock (> {MAX_FUTURE_MIN})")
     stale = (age > MAX_AGE_MIN or future) and not args.ignore_age
+    status = 0
+    state_changed = False
+    problems = []
+    missing = missing_stations(stations)
+    if missing:
+        problems.append(f"Not in KNMI's table (renamed or removed?): {', '.join(missing)}.")
+    if win and not stale and not args.html and not args.dry_run:
+        state_changed, silent = count_no_data(state, stations)
+        silent = [n for n in silent if n not in missing]
+        if silent:
+            problems.append(f"No usable reading for {NO_DATA_RUNS} checks in a row or more: {', '.join(silent)}.")
+    if problems:
+        result["problems"] = problems
+        log(f"STATION DATA MISSING: {' '.join(problems)}")
+        status = 1
     locations = {}
     for name, cfg in LOCATIONS.items():
         loc = {"stations": {n: stations.get(n) for n in [cfg["primary"]] + cfg["others"]}}
@@ -594,17 +638,17 @@ def _run(args, config, now):
             loc.update(status="stale", clear=None, reason=reason)
         else:
             ok, basis, why = decide(stations, cfg["primary"], cfg["others"])
-            loc.update(status="clear" if ok else "not_clear", clear=ok, basis=basis, reason=why)
+            loc.update(status={True: "clear", False: "not_clear", None: "no_data"}[ok],
+                       clear=ok, basis=basis, reason=why)
         loc["alerted_this_evening"] = alerts.get(name) == evening.isoformat()
         locations[name] = loc
     result["locations"] = locations
 
     # Alerts only inside the real window, so a manual --force-window test can
     # never use up tonight's alerts.
-    status = 0
     newly = [n for n, loc in locations.items() if loc["clear"] and not loc["alerted_this_evening"]]
     if newly and win and not args.no_alert and not args.dry_run:
-        label = {"clear": "clear", "not_clear": "not clear", "stale": "no fresh data"}
+        label = {"clear": "clear", "not_clear": "not clear", "stale": "no fresh data", "no_data": "no usable data"}
         msg = "\n".join(
             [f"Clear sky over {' and '.join(newly)}."]
             + [f"{n}: {label[loc['status']]} ({loc['reason']})" for n, loc in locations.items()]
@@ -627,6 +671,7 @@ def _run(args, config, now):
                 locations[n]["alerted_this_evening"] = True
             state["last_alert_at"] = now.isoformat(timespec="seconds")
             result["alert_sent"] = newly
+            state_changed = False  # saved here, with the alert
             try:
                 write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
             except OSError as e:
@@ -638,6 +683,12 @@ def _run(args, config, now):
                     f"{type(e).__name__}: {e}. Later runs will repeat the alert until "
                     f"{STATE_DIR}/state.json can be written")
                 status = 1
+    if state_changed:  # only the count of checks without data: losing it delays a warning, no more
+        try:
+            write_json_atomic(os.path.join(STATE_DIR, "state.json"), state)
+        except OSError as e:
+            log(f"state.json could not be saved: {type(e).__name__}: {e}")
+            status = 1
 
     if not args.dry_run:
         record(result)

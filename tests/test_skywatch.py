@@ -360,22 +360,34 @@ class DecideTests(unittest.TestCase):
         ok, _, _ = skywatch.decide({"Schiphol": self.st("licht bewolkt", 19999)}, "Schiphol", self.OTHERS)
         self.assertFalse(ok)
 
-    def test_primary_weer_without_zicht_is_not_clear(self):
+    def test_primary_clear_weer_without_zicht_is_unknown(self):
         ok, basis, why = skywatch.decide({"Schiphol": self.st("onbewolkt", None)}, "Schiphol", self.OTHERS)
-        self.assertEqual((ok, basis), (False, "Schiphol"))
+        self.assertEqual((ok, basis), (None, "Schiphol"))
         self.assertIn("no visibility", why)
+
+    def test_primary_cloudy_without_zicht_is_not_clear(self):
+        ok, _, _ = skywatch.decide({"Schiphol": self.st("geheel bewolkt", None)}, "Schiphol", self.OTHERS)
+        self.assertIs(ok, False)
 
     def test_majority_three_of_four(self):
         s = {n: self.st("onbewolkt", 30000) for n in self.OTHERS[:3]}
         s["Den Helder"] = self.st("geheel bewolkt", 30000)
         self.assertEqual(skywatch.decide(s, "Schiphol", self.OTHERS)[:2], (True, "majority"))
 
-    def test_majority_two_of_four_with_missing_data(self):
+    def test_majority_undecided_when_missing_data_could_tip_it(self):
         s = {n: self.st("onbewolkt", 30000) for n in self.OTHERS[:2]}  # two have no data
+        self.assertEqual(skywatch.decide(s, "Schiphol", self.OTHERS)[:2], (None, "majority"))
+
+    def test_majority_not_clear_when_missing_data_cannot_tip_it(self):
+        s = {n: self.st("geheel bewolkt", 30000) for n in self.OTHERS[:2]}
         self.assertEqual(skywatch.decide(s, "Schiphol", self.OTHERS)[:2], (False, "majority"))
 
     def test_no_fallback_for_kootwijk(self):
-        self.assertEqual(skywatch.decide({}, "Deelen", [])[:2], (False, "Deelen"))
+        ok, basis, why = skywatch.decide({}, "Deelen", [])
+        self.assertEqual((ok, basis), (None, "Deelen"))
+        self.assertIn("not in KNMI's table", why)
+        _, _, why = skywatch.decide({"Deelen": self.st(None, 30000)}, "Deelen", [])
+        self.assertIn("no cloud value", why)
 
 
 class WindowTests(unittest.TestCase):
@@ -468,6 +480,77 @@ class RunTests(TempDirs):
         state = json.loads(self.read(self.state_dir, "state.json"))
         self.assertIsInstance(state["alerts"], dict)
         self.assertEqual(state["alerts"]["Amsterdam"], "2026-12-18")
+
+    def rename(self, page, *names):
+        for n in names:
+            self.assertIn(f">{n}<", page)
+            page = page.replace(f">{n}<", f">{n} Nieuw<")
+        return page
+
+    def test_renamed_station_without_fallback_is_no_data_and_loud(self):
+        page = self.rename(page_at("16:30", Deelen=("onbewolkt", 35000)), "Deelen")
+        net = FakeNet(knmi=html_response(page))
+        code, err = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 1)
+        self.assertIn("STATION DATA MISSING: Not in KNMI's table (renamed or removed?): Deelen.", err)
+        latest = self.latest()
+        self.assertEqual(latest["locations"]["Kootwijk"]["status"], "no_data")
+        self.assertIsNone(latest["locations"]["Kootwijk"]["clear"])
+        self.assertIn("Deelen", latest["problems"][0])
+        self.assertEqual(latest["locations"]["Amsterdam"]["status"], "not_clear")
+        self.assertEqual(net.ntfy_calls, [])
+
+    def test_renamed_primary_still_votes_and_alerts_but_is_loud(self):
+        clear = ("onbewolkt", 35000)
+        page = self.rename(page_at("16:30", Voorschoten=clear, Lelystad=clear, De_Bilt=clear), "Schiphol")
+        net = FakeNet(knmi=html_response(page))
+        code, err = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 1)
+        self.assertIn("Schiphol", err)
+        self.assertEqual(self.latest()["alert_sent"], ["Amsterdam"])
+        self.assertEqual(len(net.ntfy_calls), 1)
+
+    def test_renamed_fallback_station_is_loud_too(self):
+        page = self.rename(page_at("16:30", **CLEAR_PAGE), "Den Helder")
+        code, err = self.run_skywatch(FakeNet(knmi=html_response(page)), at(16, 35))
+        self.assertEqual(code, 1)
+        self.assertIn("Den Helder", err)
+        self.assertEqual(self.latest()["alert_sent"], ["Amsterdam"])
+
+    def test_empty_weer_everywhere_is_no_data(self):
+        page = page_at("16:30", **{n.replace(" ", "_"): ("", 35000) for n in
+                                   ("Schiphol", "Voorschoten", "Lelystad", "De Bilt", "Den Helder", "Deelen")})
+        code, err = self.run_skywatch(FakeNet(knmi=html_response(page)), at(16, 35))
+        self.assertEqual((code, err), (0, ""))  # one gap is no fault yet
+        self.assertEqual({l["status"] for l in self.latest()["locations"].values()}, {"no_data"})
+
+    def test_primary_without_data_for_hours_becomes_a_fault(self):
+        gap = FakeNet(knmi=html_response(page_at("16:30", Deelen=("", 35000))))
+        with mock.patch.object(skywatch, "NO_DATA_RUNS", 3):
+            self.assertEqual(self.run_skywatch(gap, at(16, 35)), (0, ""))
+            self.assertEqual(self.run_skywatch(gap, at(16, 45)), (0, ""))
+            code, err = self.run_skywatch(gap, at(16, 55))
+            self.assertEqual(code, 1)
+            self.assertIn("No usable reading for 3 checks in a row or more: Deelen.", err)
+            # One good reading ends it, and the count starts again.
+            good = FakeNet(knmi=html_response(page_at("17:00")))
+            self.assertEqual(self.run_skywatch(good, at(17, 5)), (0, ""))
+            self.assertEqual(self.run_skywatch(FakeNet(knmi=html_response(
+                page_at("17:10", Deelen=("", 35000)))), at(17, 15)), (0, ""))
+
+    def test_counting_gaps_keeps_the_alert_record(self):
+        page = page_at("16:30", Schiphol=("onbewolkt", 35000), Deelen=("", 35000))
+        net = FakeNet(knmi=html_response(page))
+        self.run_skywatch(net, at(16, 35))
+        self.run_skywatch(net, at(16, 45))
+        self.assertEqual(len(net.ntfy_calls), 1)
+        state = json.loads(self.read(self.state_dir, "state.json"))
+        self.assertEqual(state["no_data_runs"], {"Deelen": 2})
+        self.assertEqual(state["alerts"], {"Amsterdam": "2026-12-18"})
+
+    def test_good_readings_write_no_state(self):
+        self.run_skywatch(FakeNet(knmi=html_response(page_at("16:30"))), at(16, 35))
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "state.json")))
 
     def test_force_window_never_alerts(self):
         net = FakeNet(knmi=html_response(page_at("11:55", **CLEAR_PAGE)))

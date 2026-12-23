@@ -25,7 +25,7 @@ Code: <https://github.com/djinh/skywatch>.
    timestamp from the "Waarnemingen &lt;date&gt; &lt;time&gt; uur" heading, and reads
    *Weer* and *Zicht* for Schiphol, Voorschoten, Lelystad, De Bilt, Den Helder
    and Deelen.
-   Columns are located by header name. A row with fewer cells than the header
+   Columns are located by header name, and Zicht must be in metres. A row with fewer cells than the header
    may have shifted columns, so nothing in it is trusted: that station counts
    as having no data.
 3. **Freshness.** If the observation is more than 40 minutes old, the reading
@@ -79,8 +79,12 @@ in the config file, and subscribe to it in the ntfy app.
 | Exit | Meaning |
 |---|---|
 | 0 | ran normally (including outside the window) |
-| 1 | the KNMI page couldn't be fetched or read, station data is missing (see *Missing stations*), an alert failed, an alert was sent but `state.json` couldn't be saved (`STATE NOT SAVED …`: later runs repeat it until fixed), or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
+| 1 | the KNMI page couldn't be fetched or read, station data is missing (see *Missing stations*), an alert failed, a result or the state couldn't be saved, or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
 | 2 | the ntfy configuration is missing or invalid; nothing was checked |
+
+If `state.json` can't be saved after an alert (a full disk), the alert is noted
+in `/run/skywatch/state.json` instead, so later runs don't repeat it. Only when
+both fail (`STATE NOT SAVED …`) do they send it again.
 
 Details go to stderr (cron appends them to `/var/log/skywatch.log`). The
 web-served `latest.json` and `satellite.json` only get a short description,
@@ -118,7 +122,9 @@ sudo python3 /opt/skywatch/skywatch.py --test-ntfy          # send a test push t
 tail -n 5 /var/lib/skywatch/history.jsonl
 ```
 
-`--force-window` never sends a real alert, so it can't use up tonight's one alert.
+`--html FILE` (parse a saved page) never sends an alert, and `--force-window`
+sends none outside the window, so neither can use up tonight's. Inside the
+window `--force-window` is an ordinary run; add `--no-alert` to be sure.
 To allow more alerts tonight, delete `/var/lib/skywatch/state.json`.
 
 ## Changing it

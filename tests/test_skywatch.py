@@ -155,6 +155,10 @@ class TempDirs(unittest.TestCase):
             code = skywatch.run(a or args(), config)
         return code, err.getvalue()
 
+    def beat(self):
+        with open(os.path.join(self.www_dir, "run.json")) as f:
+            return json.load(f)
+
     def latest(self):
         with open(os.path.join(self.www_dir, "latest.json")) as f:
             return json.load(f)
@@ -244,6 +248,10 @@ class ConfigTests(TempDirs):
         self.assertIn("configuration error: NTFY_TOPIC is not set", err.getvalue())
         self.assertEqual(net.requests, [])
         self.assertNotIn(TOKEN, err.getvalue())
+        beat = self.beat()
+        self.assertEqual(beat["run_at"], "2026-12-18T16:35:00+01:00")
+        self.assertIn("configuration is missing or invalid", beat["error"])
+        self.assertNotIn(self.config_file, json.dumps(beat))
 
     def test_dry_run_needs_no_config(self):
         os.unlink(self.config_file)
@@ -411,6 +419,52 @@ class WindowTests(unittest.TestCase):
 # --- whole runs ---------------------------------------------------------------
 
 CLEAR_PAGE = dict(Schiphol=("onbewolkt", 35000), Deelen=("geheel bewolkt", 20000))
+
+
+class HeartbeatTests(TempDirs):
+    def test_outside_window_names_the_next_window(self):
+        self.run_skywatch(FakeNet(), at(12, 0))
+        beat = self.beat()
+        self.assertEqual(beat["run_at"], "2026-12-18T12:00:00+01:00")
+        self.assertTrue(beat["window"]["start"].startswith("2026-12-18T15:2"), beat)
+        self.assertEqual(beat["window"]["end"], "2026-12-19T01:00:00+01:00")
+        self.assertNotIn("error", beat)
+
+    def test_after_midnight_names_the_running_window(self):
+        self.run_skywatch(FakeNet(knmi=http.client.BadStatusLine("x")), at(0, 30, day=19))
+        self.assertEqual(self.beat()["window"]["end"], "2026-12-19T01:00:00+01:00")
+
+    def test_good_run_clears_the_configuration_error(self):
+        skywatch.write_heartbeat(at(11, 50), error="broken")
+        self.run_skywatch(FakeNet(), at(12, 0))
+        self.assertNotIn("error", self.beat())
+
+    def test_skipped_run_leaves_no_heartbeat(self):
+        held = skywatch.run_lock()
+        self.addCleanup(held.close)
+        self.run_skywatch(FakeNet(), at(12, 0))
+        self.assertFalse(os.path.exists(os.path.join(self.www_dir, "run.json")))
+
+    def test_write_failure_does_not_stop_the_alert(self):
+        real = skywatch.write_json_atomic
+
+        def failing(path, obj):
+            if path.endswith("run.json"):
+                raise OSError(28, "No space left on device")
+            return real(path, obj)
+
+        net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)))
+        with mock.patch.object(skywatch, "write_json_atomic", failing):
+            code, err = self.run_skywatch(net, at(16, 35))
+        self.assertEqual(code, 0)
+        self.assertIn("run.json could not be written", err)
+        self.assertEqual(len(net.ntfy_calls), 1)
+
+    def test_checking_the_configuration_is_not_a_run(self):
+        self.write_config("")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(skywatch.main(["--check-config"]), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.www_dir, "run.json")))
 
 
 class RunTests(TempDirs):

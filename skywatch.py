@@ -520,6 +520,27 @@ def record(result):
         f.write(json.dumps(result, ensure_ascii=False) + "\n")
 
 
+def write_heartbeat(now, error=None):
+    """Write WWW_DIR/run.json: that a run started now, and the window it is in
+    or that comes next. The status page compares it with the clock, so it can
+    tell when the checks have stopped. `error` (public text) says why a run
+    could check nothing."""
+    day, start, end = evening_window(now) or (None, None, None)
+    if day is None:
+        day = now.astimezone(TZ).date()
+        start = sunset(day) - WINDOW_BEFORE_SUNSET
+        end = dt.datetime.combine(day + dt.timedelta(days=1), WINDOW_END, TZ)
+    beat = {"run_at": now.isoformat(timespec="seconds"),
+            "window": {"start": start.isoformat(timespec="seconds"),
+                       "end": end.isoformat(timespec="seconds")}}
+    if error:
+        beat["error"] = error
+    try:
+        write_json_atomic(os.path.join(WWW_DIR, "run.json"), beat)
+    except OSError as e:  # the page will say the checks stopped; the check itself can go on
+        log(f"run.json could not be written: {type(e).__name__}: {e}")
+
+
 def run_lock():
     """Take the run lock, or return None if another run holds it.
 
@@ -550,6 +571,8 @@ def run(args, config=None):
             log("another skywatch run is still going; skipped this one")
             return 1
     try:
+        if not (args.dry_run or args.html):
+            write_heartbeat(now)
         return _run(args, config, now)
     finally:
         if lock:
@@ -726,6 +749,9 @@ def main(argv=None):
             config = load_ntfy_config()
         except ConfigError as e:
             log(f"configuration error: {e}. Nothing was checked and no alert can be sent until this is fixed.")
+            if not (args.dry_run or args.html or args.check_config or args.test_ntfy):
+                write_heartbeat(_now(), error="The alert configuration is missing or invalid, "
+                                              "so the sky is not being checked.")
             return 2
     if args.check_config:
         print(f"ntfy configuration ok: topic and token set ({TOKEN_FILE})")

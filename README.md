@@ -91,6 +91,9 @@ If `state.json` can't be saved after an alert (a full disk), the alert is noted
 in `/run/skywatch/state.json` instead, so later runs don't repeat it. Only when
 both fail (`STATE NOT SAVED …`) do they send it again.
 
+If either existing state file cannot be read as a JSON object, the run logs its
+path and problem, exits 1, and still checks the sky; an unsaved alert may go out again next run.
+
 Details go to stderr (cron appends them to `/var/log/skywatch.log`). The
 web-served `latest.json` and `satellite.json` only get a short description,
 never raw exception text, and the topic and token are never logged. A failing

@@ -511,6 +511,19 @@ def _read_json(path):
     return data if isinstance(data, dict) else {}
 
 
+def _read_state_json(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as e:
+        return {}, type(e).__name__
+    if not isinstance(data, dict):
+        return {}, "not a JSON object"
+    return data, None
+
+
 def mirror_satellite(now):
     """Copy KNMI's latest satellite image to WWW_DIR/satellite.jpg.
 
@@ -558,14 +571,20 @@ def mirror_satellite(now):
 
 def load_state():
     """The saved state, plus any alerts that could only be noted in RUN_DIR."""
-    state = _read_json(os.path.join(STATE_DIR, "state.json"))
-    spare = _read_json(os.path.join(RUN_DIR, "state.json")).get("alerts")
+    state_path = os.path.join(STATE_DIR, "state.json")
+    spare_path = os.path.join(RUN_DIR, "state.json")
+    state, problem = _read_state_json(state_path)
+    problems = [(state_path, problem)] if problem else []
+    spare_data, problem = _read_state_json(spare_path)
+    if problem:
+        problems.append((spare_path, problem))
+    spare = spare_data.get("alerts")
     alerts = state.setdefault("alerts", {})
     if isinstance(spare, dict) and isinstance(alerts, dict):
         for name, evening in spare.items():
             if isinstance(evening, str) and evening > str(alerts.get(name) or ""):
                 alerts[name] = evening
-    return state
+    return state, problems
 
 
 def save_state(state):
@@ -698,7 +717,10 @@ def _run(args, config, now):
 
     age = (now - obs_time).total_seconds() / 60
     result.update(observed_at=obs_time.isoformat(timespec="minutes"), age_min=round(age, 1))
-    state = load_state()
+    state, state_problems = load_state()
+    for path, problem in state_problems:
+        log(f"{path} can't be read: {problem}; the record of alerts already sent may be lost, "
+            "so this evening's alert may go out again")
     alerts = state.setdefault("alerts", {})
     if not isinstance(alerts, dict):
         log("state.json: 'alerts' is not an object; reset to {}")
@@ -709,7 +731,7 @@ def _run(args, config, now):
     if future and not args.ignore_age:
         log(f"observation time {obs_time.isoformat(timespec='minutes')} is {-age:.0f} min ahead of the clock (> {MAX_FUTURE_MIN})")
     stale = (age > MAX_AGE_MIN or future) and not args.ignore_age
-    status = 0
+    status = 1 if state_problems else 0
     state_changed = False
     problems = []
     missing = missing_stations(stations)

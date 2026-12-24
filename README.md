@@ -84,15 +84,18 @@ in the config file, and subscribe to it in the ntfy app.
 | Exit | Meaning |
 |---|---|
 | 0 | ran normally (including outside the window) |
-| 1 | the KNMI page couldn't be fetched or read, station data is missing (see *Missing stations*), an alert failed, a result or the state couldn't be saved, or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
+| 1 | the KNMI page couldn't be fetched or read, station data is missing (see *Missing stations*), an alert failed, a result couldn't be saved, the state couldn't be read or saved, or another run still held the lock (one run at a time, so overlapping runs can't alert twice) |
 | 2 | the ntfy configuration is missing or invalid; nothing was checked |
 
 If `state.json` can't be saved after an alert (a full disk), the alert is noted
 in `/run/skywatch/state.json` instead, so later runs don't repeat it. Only when
 both fail (`STATE NOT SAVED …`) do they send it again.
 
-If either existing state file cannot be read as a JSON object, the run logs its
-path and problem, exits 1, and still checks the sky; an unsaved alert may go out again next run.
+If `state.json` or its spare copy is there but can't be read, the run logs which
+file and why (`STATE NOT READ …`) and exits 1, but still checks the sky. Alerts
+already sent this evening may then go out once more. The next alert writes a good
+file; until then every check in the window says it again, unless you delete the
+bad one.
 
 Details go to stderr (cron appends them to `/var/log/skywatch.log`). The
 web-served `latest.json` and `satellite.json` only get a short description,

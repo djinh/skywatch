@@ -556,7 +556,7 @@ class RunTests(TempDirs):
     def test_unreadable_state_is_logged_and_alert_saved(self):
         path = os.path.join(self.state_dir, "state.json")
         os.makedirs(self.state_dir)
-        for broken, reason in (("{\"alerts\":", "JSONDecodeError"), ("", "JSONDecodeError"),
+        for broken, reason in (("{\"alerts\":", "not valid JSON"), ("", "not valid JSON"),
                                ("[]", "not a JSON object")):
             with self.subTest(broken=broken):
                 if os.path.exists(path):
@@ -569,9 +569,8 @@ class RunTests(TempDirs):
                     f.write(broken)
                 code, err = self.run_skywatch(net, at(16, 35))
                 self.assertEqual(code, 1)
-                self.assertIn(f"{path} can't be read: {reason}", err)
-                self.assertIn("the record of alerts already sent may be lost", err)
-                self.assertIn("this evening's alert may go out again", err)
+                self.assertIn(f"STATE NOT READ: {path}: {reason}.", err)
+                self.assertIn("they may go out again", err)
                 if broken:
                     self.assertNotIn(broken, err)
                 self.assertEqual(len(net.ntfy_calls), 1)
@@ -590,7 +589,7 @@ class RunTests(TempDirs):
         for now in (at(16, 35), at(16, 45)):
             code, err = self.run_skywatch(net, now)
             self.assertEqual(code, 1)
-            self.assertIn(f"{path} can't be read: JSONDecodeError", err)
+            self.assertIn(f"STATE NOT READ: {path}: not valid JSON.", err)
             self.assertEqual(net.ntfy_calls, [])
             self.assertEqual(self.latest()["locations"]["Amsterdam"]["status"], "not_clear")
         self.assertEqual(len(self.read(self.state_dir, "history.jsonl").splitlines()), 2)
@@ -601,13 +600,13 @@ class RunTests(TempDirs):
         net = FakeNet(knmi=html_response(page_at("16:30", **CLEAR_PAGE)))
         code, err = self.run_skywatch(net, at(16, 35))
         self.assertEqual(code, 1)
-        self.assertIn(f"{path} can't be read: IsADirectoryError", err)
+        self.assertIn(f"STATE NOT READ: {path}: Is a directory.", err)
         self.assertEqual(len(net.ntfy_calls), 1)
         spare = json.loads(self.read(skywatch.RUN_DIR, "state.json"))
         self.assertEqual(spare["alerts"], {"Amsterdam": "2026-12-18"})
         code, err = self.run_skywatch(net, at(16, 45))
         self.assertEqual(code, 1)
-        self.assertIn(f"{path} can't be read: IsADirectoryError", err)
+        self.assertIn(f"STATE NOT READ: {path}: Is a directory.", err)
         self.assertEqual(len(net.ntfy_calls), 1)
 
     def test_bad_state_file_does_not_hide_alerts_in_the_other_copy(self):
@@ -622,13 +621,13 @@ class RunTests(TempDirs):
             f.write("[]")
         code, err = self.run_skywatch(net, at(16, 35))
         self.assertEqual(code, 1)
-        self.assertIn(f"{spare_path} can't be read: not a JSON object", err)
+        self.assertIn(f"STATE NOT READ: {spare_path}: not a JSON object.", err)
         self.assertEqual(net.ntfy_calls, [])
         os.unlink(spare_path)
         os.makedirs(spare_path)
         code, err = self.run_skywatch(net, at(16, 40))
         self.assertEqual(code, 1)
-        self.assertIn(f"{spare_path} can't be read: IsADirectoryError", err)
+        self.assertIn(f"STATE NOT READ: {spare_path}: Is a directory.", err)
         self.assertEqual(net.ntfy_calls, [])
         os.rmdir(spare_path)
 
@@ -638,7 +637,7 @@ class RunTests(TempDirs):
         skywatch.write_json_atomic(spare_path, {"alerts": {"Amsterdam": "2026-12-18"}})
         code, err = self.run_skywatch(net, at(16, 45))
         self.assertEqual(code, 1)
-        self.assertIn(f"{state_path} can't be read: JSONDecodeError", err)
+        self.assertIn(f"STATE NOT READ: {state_path}: not valid JSON.", err)
         self.assertEqual(net.ntfy_calls, [])
 
     def test_bad_satellite_metadata_is_still_silent(self):
@@ -720,7 +719,7 @@ class RunTests(TempDirs):
     def test_good_readings_write_no_state(self):
         code, err = self.run_skywatch(FakeNet(knmi=html_response(page_at("16:30"))), at(16, 35))
         self.assertEqual(code, 0)
-        self.assertNotIn("state.json can't be read", err)
+        self.assertNotIn("STATE NOT READ", err)
         self.assertFalse(os.path.exists(os.path.join(self.state_dir, "state.json")))
 
     def test_force_window_never_alerts(self):

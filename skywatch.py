@@ -502,13 +502,26 @@ def _http_date(value):
     return d.astimezone(TZ).isoformat(timespec="seconds")
 
 
-def _read_json(path):
+def _load_json(path):
+    """(the JSON object in `path`, None), or ({}, why it can't be used). A file
+    that isn't there is an empty object, not a problem."""
     try:
         with open(path) as f:
             data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}, None
+    except OSError as e:
+        return {}, e.strerror or type(e).__name__
+    except ValueError:  # not JSON, or not even text
+        return {}, "not valid JSON"
+    if not isinstance(data, dict):
+        return {}, "not a JSON object"
+    return data, None
+
+
+def _read_json(path):
+    """The JSON object in `path`, or {} when there is none to be had."""
+    return _load_json(path)[0]
 
 
 def mirror_satellite(now):
@@ -557,15 +570,18 @@ def mirror_satellite(now):
 
 
 def load_state():
-    """The saved state, plus any alerts that could only be noted in RUN_DIR."""
-    state = _read_json(os.path.join(STATE_DIR, "state.json"))
-    spare = _read_json(os.path.join(RUN_DIR, "state.json")).get("alerts")
+    """The saved state, plus any alerts that could only be noted in RUN_DIR, and
+    [(path, why)] for a file that is there but can't be used."""
+    paths = [os.path.join(d, "state.json") for d in (STATE_DIR, RUN_DIR)]
+    (state, _), (spare, _) = files = [_load_json(p) for p in paths]
+    problems = [(p, why) for p, (_, why) in zip(paths, files) if why]
+    spare = spare.get("alerts")
     alerts = state.setdefault("alerts", {})
     if isinstance(spare, dict) and isinstance(alerts, dict):
         for name, evening in spare.items():
             if isinstance(evening, str) and evening > str(alerts.get(name) or ""):
                 alerts[name] = evening
-    return state
+    return state, problems
 
 
 def save_state(state):
@@ -698,7 +714,11 @@ def _run(args, config, now):
 
     age = (now - obs_time).total_seconds() / 60
     result.update(observed_at=obs_time.isoformat(timespec="minutes"), age_min=round(age, 1))
-    state = load_state()
+    state, state_problems = load_state()
+    for path, problem in state_problems:
+        # Go on without it: one alert too many is better than none.
+        log(f"STATE NOT READ: {path}: {problem}. The alerts already sent this evening may be "
+            "forgotten, so they may go out again")
     alerts = state.setdefault("alerts", {})
     if not isinstance(alerts, dict):
         log("state.json: 'alerts' is not an object; reset to {}")
@@ -709,7 +729,7 @@ def _run(args, config, now):
     if future and not args.ignore_age:
         log(f"observation time {obs_time.isoformat(timespec='minutes')} is {-age:.0f} min ahead of the clock (> {MAX_FUTURE_MIN})")
     stale = (age > MAX_AGE_MIN or future) and not args.ignore_age
-    status = 0
+    status = 1 if state_problems else 0
     state_changed = False
     problems = []
     missing = missing_stations(stations)
